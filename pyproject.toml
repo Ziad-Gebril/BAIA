@@ -4,11 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "baia-leadflow"
-version = "0.1.0"
-description = "BAIA LeadFlow API foundation"
+version = "0.2.0"
+description = "BAIA LeadFlow API"
 requires-python = ">=3.11"
 dependencies = [
+    "email-validator>=2.2,<3",
     "fastapi>=0.115,<1.0",
+    "openai>=2.0,<4",
+    "psycopg[binary]>=3.2,<4",
     "uvicorn>=0.34,<1.0",
 ]
 

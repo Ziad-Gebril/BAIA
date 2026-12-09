@@ -1,11 +1,79 @@
-"""Minimal FastAPI application entry point."""
+"""FastAPI application entry point."""
 
-from fastapi import FastAPI
+from contextlib import asynccontextmanager
+import asyncio
+import logging
+from typing import AsyncIterator
 
-app = FastAPI(title="LeadFlow API", version="0.1.0")
+from fastapi import FastAPI, HTTPException, status
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from starlette.requests import Request
+
+from leadflow.api.leads import router as leads_router
+from leadflow.api.internal_crm import router as internal_crm_router
+from leadflow.db.connection import DatabaseUnavailableError, check_connection
+from leadflow.db.migrations import apply_migrations
+from leadflow.services.workflow_dispatch import dispatch_pending_workflow_events
+
+logger = logging.getLogger(__name__)
+
+
+async def _workflow_event_worker() -> None:
+    while True:
+        try:
+            await asyncio.to_thread(dispatch_pending_workflow_events)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            logger.error("Workflow event dispatcher failed (%s)", type(error).__name__)
+        await asyncio.sleep(3)
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    apply_migrations()
+    worker = asyncio.create_task(_workflow_event_worker())
+    try:
+        yield
+    finally:
+        worker.cancel()
+        try:
+            await worker
+        except asyncio.CancelledError:
+            pass
+
+
+app = FastAPI(title="LeadFlow API", version="0.2.0", lifespan=lifespan)
+app.include_router(leads_router)
+app.include_router(internal_crm_router)
+
+
+@app.exception_handler(RequestValidationError)
+async def sanitized_validation_error(
+    _: Request,
+    error: RequestValidationError,
+) -> JSONResponse:
+    """Return validation locations without echoing submitted values."""
+    safe_errors = [
+        {
+            "loc": list(item.get("loc", ())),
+            "msg": item.get("msg", "Invalid value"),
+            "type": item.get("type", "value_error"),
+        }
+        for item in error.errors()
+    ]
+    return JSONResponse(status_code=422, content={"detail": safe_errors})
 
 
 @app.get("/health", tags=["operations"])
-async def health() -> dict[str, str]:
-    """Report that the API process is serving requests."""
+def health() -> dict[str, str]:
+    """Report that the API and its PostgreSQL connection are ready."""
+    try:
+        check_connection()
+    except DatabaseUnavailableError as error:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database is temporarily unavailable.",
+        ) from error
     return {"status": "ok"}

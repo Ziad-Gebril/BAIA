@@ -24,6 +24,8 @@ openssl rand -hex 32
 
 Do not commit `.env`. Keep the encryption key safe and backed up: n8n uses it to protect stored credentials. The sample ports bind to `127.0.0.1` so they are not directly exposed to the network. For remote access, use an SSH tunnel or configure a TLS reverse proxy and update the n8n public URL settings accordingly.
 
+For AI classification, set `OPENAI_API_KEY` in `.env`. `OPENAI_MODEL` defaults to `gpt-6-luna`, a cost-efficient model that supports Structured Outputs. Without a configured or available OpenAI API, intake still saves the lead with an `unknown` classification routed for human review.
+
 ## Start
 
 ```sh
@@ -32,7 +34,7 @@ docker compose up --build -d
 
 The first PostgreSQL startup uses `POSTGRES_ADMIN_PASSWORD` only for its bootstrap superuser. Its initialization script creates a separate `leadflow` database and limited role using `LEADFLOW_DB_USER` and `LEADFLOW_DB_PASSWORD`, plus an `n8n` database and limited role using `N8N_DB_USER` and `N8N_DB_PASSWORD`. n8n waits until PostgreSQL is healthy before starting. PostgreSQL is not published on a host port.
 
-Containers use the private Compose network: n8n can reach the API at `http://api:8000`, and both can reach PostgreSQL on `db:5432`. The API foundation does not connect to PostgreSQL yet; application persistence will be wired when its data model is introduced.
+Containers use the private Compose network: n8n can reach the API at `http://api:8000`, and the API and n8n connect to their separate PostgreSQL databases on `db:5432`.
 
 ## Health checks
 
@@ -46,6 +48,34 @@ The API returns `{"status":"ok"}`. Compose also checks PostgreSQL readiness and 
 ```sh
 docker compose logs -f api n8n db
 ```
+
+## Lead intake
+
+Submit a lead to `POST /leads` with required `full_name` and `email`, and optional `company`, `phone`, and `message` fields. For example:
+
+```json
+{
+  "full_name": "Ada Lovelace",
+  "email": "ada@example.com",
+  "company": "Analytical Engines",
+  "phone": "+1 555 0100",
+  "message": "Our office AC has stopped cooling and the building is getting hot."
+}
+```
+
+Successful submissions return HTTP `201` with a UUID, creation timestamp, and structured classification fields: `lead_type`, `urgency`, `intent`, `summary`, `requires_human_review`, and `confidence`. HVAC `lead_type` is restricted server-side to `repair`, `installation`, `replacement`, `maintenance`, `quote`, `other`, or `unknown`. Urgency values are `low`, `medium`, `high`, or `unknown`; intent uses a fixed set that includes `service_request`, `quote_request`, `product_inquiry`, and `unknown`. Confidence below `0.7`, unknown labels, or the model's review flag route the lead to human review. If the message is missing or OpenAI is unavailable, intake still succeeds with unknown labels and human review required. Invalid fields return HTTP `422`; a duplicate normalized email returns HTTP `409`.
+
+Only the customer message is sent to OpenAI. The prompt treats it as untrusted data and instructs the model to use only stated facts, with no invented prices, quotes, availability, appointment times, or timelines. The original submitted fields are stored in `leads.original_submission` as a JSONB snapshot. Classification is stored separately in `lead_classifications` and does not overwrite the lead fields or snapshot. The confidence score is model-estimated and should not be treated as a calibrated probability.
+
+## n8n Workflow 001
+
+The importable workflow is `workflows/n8n/workflow_001_new_lead_processing.json`. Set `N8N_NEW_LEAD_WEBHOOK_URL` to the internal n8n production webhook URL (default `http://n8n:5678/webhook/leadflow-new-lead`). The API writes a `lead.created` event to a PostgreSQL outbox in the same transaction as the lead. A background dispatcher posts the event and retries failed deliveries with backoff; `GET /leads/{lead_id}/workflow-delivery` shows the delivery state and safe error code. n8n retrieves the complete lead from `GET /leads/{lead_id}` and records one follow-up action through `POST /leads/{lead_id}/follow-ups`. The database unique key makes workflow retries idempotent, and the API rejects a follow-up status that does not match the stored human-review flag.
+
+To install it, open the local n8n editor, choose **Workflows → Import from File**, select the JSON export, save it, and publish/activate the workflow. The production webhook is `http://localhost:${N8N_PORT:-5678}/webhook/leadflow-new-lead`; the API uses the internal URL above. The two notification nodes are mock-only and send nothing. A review lead is recorded as `pending_human_review`; a normal lead is recorded as `queued`. Neither status promises a response time or appointment. Malformed webhook bodies receive HTTP 400; API/follow-up failures are visible in n8n executions and remain pending in the API outbox for retry.
+
+## Internal CRM endpoints
+
+The internal endpoints `POST /internal/leads/{lead_id}/crm-sync` and `GET /internal/leads/{lead_id}/crm-sync` require the `X-LeadFlow-Internal-Key` header. Set `LEADFLOW_INTERNAL_API_KEY` in the ignored local `.env` to a separate random value (for example, generate one with `openssl rand -hex 32`). It is separate from `HUBSPOT_SERVICE_KEY`, is passed only to FastAPI, and is never included in a workflow export. Authentication fails closed while the variable is unset. The POST endpoint reuses the server-side CRM eligibility and idempotency rules; human-review leads remain held. The GET endpoint reports persisted state and safe error codes without contacting HubSpot. Do not configure this header in n8n until its credential handling is explicitly set up.
 
 ## Stop
 

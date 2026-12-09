@@ -1,0 +1,317 @@
+{
+  "name": "Workflow 001 - New Lead Processing",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "leadflow-new-lead",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "deab4494-0cec-4cae-a52c-84edc7821818",
+      "name": "New Lead Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [0, 300],
+      "webhookId": "f99e0cf8-2e3b-4af1-8937-62a9ed1684da"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const body = $input.first().json.body ?? {};\nconst uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;\nconst valid = body.event_type === 'lead.created' && typeof body.lead_id === 'string' && uuid.test(body.lead_id) && typeof body.event_id === 'string' && uuid.test(body.event_id);\nreturn [{ json: { valid, lead_id: valid ? body.lead_id : null, event_id: valid ? body.event_id : null } }];"
+      },
+      "id": "13a92aee-19e9-4aaf-8c78-ef2cd2d13520",
+      "name": "Validate New Lead Event",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [220, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "6d8e2e61-dd33-4e8f-91be-2f4a3840e961",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "122074f5-88a9-413e-8d85-d66c8e349750",
+      "name": "Event Is Valid",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [440, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { status: 'rejected', reason: 'invalid_event' } }}",
+        "options": {
+          "responseCode": 400
+        }
+      },
+      "id": "4e8c56da-bcd5-4650-bbd5-405128927fc5",
+      "name": "Reject Invalid Event",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.4,
+      "position": [680, 500]
+    },
+    {
+      "parameters": {
+        "url": "={{ 'http://api:8000/leads/' + $json.lead_id }}",
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "json"
+            }
+          },
+          "timeout": 5000
+        }
+      },
+      "id": "b962cd6e-469f-4bc2-886c-1ba266fe3761",
+      "name": "Fetch Complete Lead",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [680, 180],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const lead = $input.first().json;\nconst requested = $items('Validate New Lead Event')[0].json.lead_id;\nconst c = lead.classification ?? {};\nconst leadTypes = ['repair', 'installation', 'replacement', 'maintenance', 'quote', 'other', 'unknown'];\nconst urgencies = ['low', 'medium', 'high', 'unknown'];\nconst intents = ['service_request', 'quote_request', 'product_inquiry', 'complaint', 'information_request', 'other', 'unknown'];\nconst valid = lead.id === requested && typeof lead.full_name === 'string' && typeof lead.email === 'string' && (lead.message === null || typeof lead.message === 'string') && leadTypes.includes(c.lead_type) && urgencies.includes(c.urgency) && intents.includes(c.intent) && typeof c.summary === 'string' && typeof c.requires_human_review === 'boolean' && typeof c.confidence === 'number' && c.confidence >= 0 && c.confidence <= 1;\nif (!valid) return [{ json: { valid: false } }];\nconst review = c.requires_human_review || c.lead_type === 'unknown' || c.urgency === 'high' || c.urgency === 'unknown' || c.intent === 'other' || c.intent === 'unknown' || c.confidence < 0.7;\nreturn [{ json: { valid: true, ...lead, workflow_requires_human_review: review } }];"
+      },
+      "id": "4dc926b7-14c7-45bd-aebc-c92ef74e1f56",
+      "name": "Validate Complete Lead",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [900, 180]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "f3c317cf-a85a-4769-a828-08085ad91bb0",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "3c737266-6e41-4bb1-97bf-84a47e65d97f",
+      "name": "Lead Is Complete",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [1120, 180]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "118191d5-9a27-4687-883f-93f9c80793d7",
+              "leftValue": "={{ $json.workflow_requires_human_review }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "0a851b67-4557-4f5c-a9d1-b01e66730350",
+      "name": "Requires Human Review",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [1340, 80]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const lead = $input.first().json;\nreturn [{ json: { lead_id: lead.id, workflow_key: 'workflow_001_new_lead_processing', status: 'pending_human_review', notification_mode: 'mock', notification_label: 'human_review', mock_notification: 'Human-review path recorded; no notification was sent.' } }];"
+      },
+      "id": "aa7e96ec-157a-41ad-8e38-7d41ee413be7",
+      "name": "Mock Human Review Notification",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1580, -20]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const lead = $input.first().json;\nreturn [{ json: { lead_id: lead.id, workflow_key: 'workflow_001_new_lead_processing', status: 'queued', notification_mode: 'mock', notification_label: 'normal', mock_notification: 'Normal processing path recorded; no notification was sent.' } }];"
+      },
+      "id": "2227686a-e228-41ae-a0e8-06652d286df5",
+      "name": "Mock Normal Notification",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1580, 180]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'http://api:8000/leads/' + $json.lead_id + '/follow-ups' }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ { workflow_key: $json.workflow_key, status: $json.status, notification_mode: $json.notification_mode, notification_label: $json.notification_label } }}",
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "json"
+            }
+          },
+          "timeout": 5000
+        }
+      },
+      "id": "5025e609-c686-4a99-a161-a86db2db2c6f",
+      "name": "Record Idempotent Follow-up",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1810, 80],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "6e127a84-d804-4869-b5d7-c2aac59a29c8",
+      "name": "Return Processed Result",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.4,
+      "position": [2040, 80]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { status: 'retry', reason: 'upstream_failure' } }}",
+        "options": {
+          "responseCode": 502
+        }
+      },
+      "id": "2ceb6676-2898-452a-b929-520d7d1139a3",
+      "name": "Return Retryable Failure",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.4,
+      "position": [1590, 520]
+    },
+    {
+      "parameters": {
+        "errorMessage": "Lead workflow step failed; inspect the n8n execution and retry."
+      },
+      "id": "55f1f91e-34f1-47ae-82c0-9387c8a44f80",
+      "name": "Mark Execution Failed",
+      "type": "n8n-nodes-base.stopAndError",
+      "typeVersion": 1,
+      "position": [1810, 520]
+    }
+  ],
+  "connections": {
+    "New Lead Webhook": {
+      "main": [[{"node": "Validate New Lead Event", "type": "main", "index": 0}]]
+    },
+    "Validate New Lead Event": {
+      "main": [[{"node": "Event Is Valid", "type": "main", "index": 0}]]
+    },
+    "Event Is Valid": {
+      "main": [
+        [{"node": "Fetch Complete Lead", "type": "main", "index": 0}],
+        [{"node": "Reject Invalid Event", "type": "main", "index": 0}]
+      ]
+    },
+    "Fetch Complete Lead": {
+      "main": [
+        [{"node": "Validate Complete Lead", "type": "main", "index": 0}],
+        [{"node": "Return Retryable Failure", "type": "main", "index": 0}]
+      ]
+    },
+    "Validate Complete Lead": {
+      "main": [[{"node": "Lead Is Complete", "type": "main", "index": 0}]]
+    },
+    "Lead Is Complete": {
+      "main": [
+        [{"node": "Requires Human Review", "type": "main", "index": 0}],
+        [{"node": "Return Retryable Failure", "type": "main", "index": 0}]
+      ]
+    },
+    "Requires Human Review": {
+      "main": [
+        [{"node": "Mock Human Review Notification", "type": "main", "index": 0}],
+        [{"node": "Mock Normal Notification", "type": "main", "index": 0}]
+      ]
+    },
+    "Mock Human Review Notification": {
+      "main": [[{"node": "Record Idempotent Follow-up", "type": "main", "index": 0}]]
+    },
+    "Mock Normal Notification": {
+      "main": [[{"node": "Record Idempotent Follow-up", "type": "main", "index": 0}]]
+    },
+    "Record Idempotent Follow-up": {
+      "main": [
+        [{"node": "Return Processed Result", "type": "main", "index": 0}],
+        [{"node": "Return Retryable Failure", "type": "main", "index": 0}]
+      ]
+    },
+    "Return Retryable Failure": {
+      "main": [[{"node": "Mark Execution Failed", "type": "main", "index": 0}]]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "saveExecutionProgress": true
+  },
+  "versionId": "cd1303d5-d6e2-46c9-92ee-1724226ba43d",
+  "meta": {
+    "templateCredsSetupCompleted": true
+  },
+  "tags": []
+}
