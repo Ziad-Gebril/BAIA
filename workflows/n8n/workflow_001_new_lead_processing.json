@@ -73,7 +73,9 @@
     },
     {
       "parameters": {
-        "url": "={{ 'http://api:8000/leads/' + $json.lead_id }}",
+        "url": "={{ 'http://api:8000/internal/workflow/leads/' + $json.lead_id }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
         "options": {
           "response": {
             "response": {
@@ -84,7 +86,7 @@
         }
       },
       "id": "b962cd6e-469f-4bc2-886c-1ba266fe3761",
-      "name": "Fetch Complete Lead",
+      "name": "Fetch Workflow Routing Data",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [680, 180],
@@ -96,10 +98,10 @@
     {
       "parameters": {
         "mode": "runOnceForAllItems",
-        "jsCode": "const lead = $input.first().json;\nconst requested = $items('Validate New Lead Event')[0].json.lead_id;\nconst c = lead.classification ?? {};\nconst leadTypes = ['repair', 'installation', 'replacement', 'maintenance', 'quote', 'other', 'unknown'];\nconst urgencies = ['low', 'medium', 'high', 'unknown'];\nconst intents = ['service_request', 'quote_request', 'product_inquiry', 'complaint', 'information_request', 'other', 'unknown'];\nconst valid = lead.id === requested && typeof lead.full_name === 'string' && typeof lead.email === 'string' && (lead.message === null || typeof lead.message === 'string') && leadTypes.includes(c.lead_type) && urgencies.includes(c.urgency) && intents.includes(c.intent) && typeof c.summary === 'string' && typeof c.requires_human_review === 'boolean' && typeof c.confidence === 'number' && c.confidence >= 0 && c.confidence <= 1;\nif (!valid) return [{ json: { valid: false } }];\nconst review = c.requires_human_review || c.lead_type === 'unknown' || c.urgency === 'high' || c.urgency === 'unknown' || c.intent === 'other' || c.intent === 'unknown' || c.confidence < 0.7;\nreturn [{ json: { valid: true, ...lead, workflow_requires_human_review: review } }];"
+        "jsCode": "const lead = $input.first().json;\nconst requested = $items('Validate New Lead Event')[0].json.lead_id;\nconst leadTypes = ['repair', 'installation', 'replacement', 'maintenance', 'quote', 'other', 'unknown'];\nconst urgencies = ['low', 'medium', 'high', 'unknown'];\nconst intents = ['service_request', 'quote_request', 'product_inquiry', 'complaint', 'information_request', 'other', 'unknown'];\nconst valid = lead.id === requested && leadTypes.includes(lead.lead_type) && urgencies.includes(lead.urgency) && intents.includes(lead.intent) && typeof lead.requires_human_review === 'boolean' && typeof lead.confidence === 'number' && lead.confidence >= 0 && lead.confidence <= 1;\nif (!valid) return [{ json: { valid: false } }];\nconst review = lead.requires_human_review || lead.lead_type === 'unknown' || lead.urgency === 'high' || lead.urgency === 'unknown' || lead.intent === 'other' || lead.intent === 'unknown' || lead.confidence < 0.7;\nreturn [{ json: { valid: true, id: lead.id, workflow_requires_human_review: review } }];"
       },
       "id": "4dc926b7-14c7-45bd-aebc-c92ef74e1f56",
-      "name": "Validate Complete Lead",
+      "name": "Validate Workflow Routing Data",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [900, 180]
@@ -192,6 +194,8 @@
       "parameters": {
         "method": "POST",
         "url": "={{ 'http://api:8000/leads/' + $json.lead_id + '/follow-ups' }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
         "sendBody": true,
         "specifyBody": "json",
         "jsonBody": "={{ { workflow_key: $json.workflow_key, status: $json.status, notification_mode: $json.notification_mode, notification_label: $json.notification_label } }}",
@@ -318,17 +322,17 @@
     },
     "Event Is Valid": {
       "main": [
-        [{"node": "Fetch Complete Lead", "type": "main", "index": 0}],
+        [{"node": "Fetch Workflow Routing Data", "type": "main", "index": 0}],
         [{"node": "Reject Invalid Event", "type": "main", "index": 0}]
       ]
     },
-    "Fetch Complete Lead": {
+    "Fetch Workflow Routing Data": {
       "main": [
-        [{"node": "Validate Complete Lead", "type": "main", "index": 0}],
+        [{"node": "Validate Workflow Routing Data", "type": "main", "index": 0}],
         [{"node": "Return Retryable Failure", "type": "main", "index": 0}]
       ]
     },
-    "Validate Complete Lead": {
+    "Validate Workflow Routing Data": {
       "main": [[{"node": "Lead Is Complete", "type": "main", "index": 0}]]
     },
     "Lead Is Complete": {
@@ -374,8 +378,8 @@
   "active": false,
   "settings": {
     "executionOrder": "v1",
-    "saveManualExecutions": true,
-    "saveExecutionProgress": true
+    "saveManualExecutions": false,
+    "saveExecutionProgress": false
   },
   "versionId": "cd1303d5-d6e2-46c9-92ee-1724226ba43d",
   "meta": {

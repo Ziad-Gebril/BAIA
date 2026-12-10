@@ -78,6 +78,38 @@ class Workflow002ExportTests(unittest.TestCase):
             "leadflow-new-lead",
         )
 
+    def test_w1_workflow_api_calls_use_credential_reference_without_embedded_secret(self) -> None:
+        for node_name in ("Fetch Workflow Routing Data", "Record Idempotent Follow-up"):
+            node = self.w1_nodes[node_name]
+            self.assertEqual(node["parameters"]["authentication"], "genericCredentialType")
+            self.assertEqual(node["parameters"]["genericAuthType"], "httpHeaderAuth")
+            self.assertNotIn("credentials", node)
+        serialized = json.dumps(self.w1)
+        self.assertNotIn("LEADFLOW_WORKFLOW_API_KEY", serialized)
+        self.assertNotIn("X-LeadFlow-Workflow-Key", serialized)
+
+    def test_w1_uses_minimal_workflow_endpoint_without_changing_credentials_or_routing(self) -> None:
+        fetch = self.w1_nodes["Fetch Workflow Routing Data"]
+        self.assertEqual(
+            fetch["parameters"]["url"],
+            "={{ 'http://api:8000/internal/workflow/leads/' + $json.lead_id }}",
+        )
+        self.assertEqual(fetch["parameters"]["genericAuthType"], "httpHeaderAuth")
+        validator = self.w1_nodes["Validate Workflow Routing Data"]["parameters"]["jsCode"]
+        for field in ("lead_type", "urgency", "intent", "requires_human_review", "confidence"):
+            self.assertIn(f"lead.{field}", validator)
+        for private_field in ("full_name", "email", "phone", "company", "message", "summary"):
+            self.assertNotIn(f"lead.{private_field}", validator)
+        self.assertFalse(self.w1["settings"]["saveExecutionProgress"])
+        self.assertEqual(
+            self.w1["connections"]["Validate Workflow Routing Data"]["main"][0][0]["node"],
+            "Lead Is Complete",
+        )
+        self.assertEqual(
+            self.w1["connections"]["Normal Follow-up Is Queued"]["main"][0][0]["node"],
+            "Queue Workflow 002 CRM Sync",
+        )
+
     def test_w2_calls_internal_endpoint_with_uuid_only_and_retries_boundedly(self) -> None:
         webhook = self.w2_nodes["CRM Sync Webhook"]
         self.assertEqual(webhook["parameters"]["path"], "leadflow-crm-sync")

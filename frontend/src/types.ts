@@ -10,6 +10,19 @@ export type Overview = {
 }
 
 export type AnalyticsRange = '7d' | '30d' | '90d' | 'all'
+export type AuthUser = {
+  id: string
+  email: string
+  display_name: string
+  role: 'admin' | 'staff'
+  is_active: boolean
+  must_change_password: boolean
+  created_at: string
+  updated_at: string
+  last_login_at: string | null
+}
+export type AuthSession = { user: AuthUser; csrf_token: string; expires_at: string }
+export type UserList = { users: AuthUser[] }
 export type LeadTrend = {
   bucket_start: string
   total: number

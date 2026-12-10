@@ -60,6 +60,20 @@ class LeadResponse(BaseModel):
     classification: ClassificationResult
 
 
+class WorkflowLeadResponse(BaseModel):
+    """Minimal lead routing data returned exclusively to Workflow 001."""
+
+    id: UUID
+    lead_type: Literal["repair", "installation", "replacement", "maintenance", "quote", "other", "unknown"]
+    urgency: Literal["low", "medium", "high", "unknown"]
+    intent: Literal[
+        "service_request", "quote_request", "product_inquiry", "complaint",
+        "information_request", "other", "unknown",
+    ]
+    requires_human_review: bool
+    confidence: float = Field(ge=0, le=1)
+
+
 class FollowUpCreate(BaseModel):
     """Workflow result recorded without contacting a real notification service."""
 

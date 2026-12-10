@@ -207,7 +207,8 @@ class ClassificationTests(unittest.TestCase):
         provider.side_effect = OpenAIError("synthetic provider outage")  # type: ignore[attr-defined]
         persist.return_value = {"id": "synthetic"}  # type: ignore[attr-defined]
         lead = LeadCreate(full_name="Synthetic Person", email="TEST@example.com", message="Original text")
-        self.assertEqual(accept_lead(lead), {"id": "synthetic"})
+        with patch("leadflow.services.intake.lead_exists_by_email", return_value=False):
+            self.assertEqual(accept_lead(lead), {"id": "synthetic"})
         stored = persist.call_args.kwargs  # type: ignore[attr-defined]
         self.assertEqual(stored["original_submission"]["email"], "TEST@example.com")
         self.assertEqual(stored["original_submission"]["message"], "Original text")
@@ -219,9 +220,11 @@ class ClassificationTests(unittest.TestCase):
             email="  TEST@Example.COM  ",
             message="Original customer text",
         )
-        with patch("leadflow.services.intake.classify_message") as classify, patch(
-            "leadflow.services.intake.persist_lead", return_value={"id": "synthetic"}
-        ) as persist:
+        with (
+            patch("leadflow.services.intake.lead_exists_by_email", return_value=False),
+            patch("leadflow.services.intake.classify_message") as classify,
+            patch("leadflow.services.intake.persist_lead", return_value={"id": "synthetic"}) as persist,
+        ):
             classify.return_value = classification()
             accept_lead(lead)
         snapshot = persist.call_args.kwargs["original_submission"]

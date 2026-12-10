@@ -22,6 +22,8 @@ Replace the placeholder values in `.env` with distinct, strong passwords for the
 openssl rand -hex 32
 ```
 
+Also set distinct random values for `AUTH_RATE_LIMIT_KEY`, `LEADFLOW_WORKFLOW_API_KEY`, and `LEADFLOW_INTERNAL_API_KEY`. Keep them in the ignored `.env`; none belongs in a browser bundle or workflow export. Local development explicitly uses `APP_ENV=development`, `AUTH_COOKIE_SECURE=false`, `AUTH_ALLOWED_ORIGIN=http://127.0.0.1:5173`, and 1,800/43,200-second idle/absolute session lifetimes. For production set `APP_ENV=production`, `AUTH_COOKIE_SECURE=true`, the exact HTTPS browser origin, and the trusted reverse-proxy CIDR list. The API refuses startup with production settings missing or inconsistent, before applying migrations.
+
 Do not commit `.env`. Keep the encryption key safe and backed up: n8n uses it to protect stored credentials. The sample ports bind to `127.0.0.1` so they are not directly exposed to the network. For remote access, use an SSH tunnel or configure a TLS reverse proxy and update the n8n public URL settings accordingly.
 
 AI classification uses the OpenAI provider by default. Set `AI_PROVIDER=openai` and configure `OPENAI_API_KEY`; `OPENAI_MODEL` defaults to `gpt-6-luna`. For temporary Groq use, set `AI_PROVIDER=groq`, configure `GROQ_API_KEY`, and optionally set `GROQ_MODEL` (default `openai/gpt-oss-20b`). The Groq model must support strict JSON Schema output. Provider selection is explicit: BAIA does not fall back to the other provider. If the selected provider is unconfigured or unavailable, intake still saves the lead with an `unknown` classification routed for human review. Keep `.env` local and never put API keys in workflow exports.
@@ -57,7 +59,29 @@ The dashboard summarizes CRM and workflow attempt counts and timestamps stored b
 
 The Analytics page offers 7-day, 30-day, 90-day, and all-time lead trends with period comparisons. Lead categories and urgency are grouped by lead creation date using the classifications currently stored for each lead. CRM status and success-rate figures are current-state snapshots; no CRM status history is stored or inferred.
 
+## Dashboard authentication
+
+Migration `011_create_dashboard_auth.sql` adds installation-local dashboard users, server-managed sessions, and short-lived login-throttle buckets. It does not add tenant IDs. Passwords use Argon2id. Session cookies are HttpOnly and SameSite protected; production cookies are Secure. Session tokens are random, opaque values stored only as hashes in PostgreSQL. The dashboard uses a session-bound CSRF token and exact Origin validation for cookie-authenticated state changes. Sessions expire after 30 minutes of user inactivity or 12 hours absolute; dashboard polling alone does not extend the idle timeout.
+
+After starting the API with the new migration, create the first administrator from an interactive terminal. The command checks for an existing administrator, prompts for the password without echoing it, enforces the configured password policy, and has no default password or public registration path:
+
+```sh
+docker compose exec api python -m leadflow.cli bootstrap-admin
+```
+
+Use an administrator account in the dashboard’s **Staff accounts** section to create staff users with temporary passwords, disable accounts, and reset staff passwords. Temporary passwords must be shared securely and are required to be changed at first sign-in. If the administrator password is lost, run `docker compose exec api python -m leadflow.cli reset-admin-password` from a privileged operator terminal; that command also revokes existing sessions.
+
+`POST /leads` and `GET /health` remain unauthenticated. Dashboard and analytics routes require a staff session. Lead read/follow-up routes require either a staff session or the distinct workflow credential; workflow credentials do not authorize dashboard or administrator routes. Internal CRM routes continue to require `LEADFLOW_INTERNAL_API_KEY` independently.
+
+### Configure the active n8n Workflow 001 manually
+
+The repository export contains no credential value or credential ID. Do not create or replace the active credential as part of this change. The live n8n instance is not modified by repository changes.
+
 ## Lead intake
+
+The public `POST /leads` endpoint accepts unauthenticated website submissions. It enforces a 64 KiB streamed-body limit, a process-local token bucket (5-request burst, refilling at 10 requests per minute per client IP), and at most three simultaneous AI classifications. Oversized requests return `413`, throttled requests return `429` with `Retry-After`, and classification capacity exhaustion returns `503` with `Retry-After`. These controls run before classification and persistence. Duplicate normalized emails are checked before classification; the database unique constraint remains authoritative for concurrent requests, so simultaneous duplicates can still incur more than one classification call.
+
+The IP limiter uses the direct socket peer unless that peer belongs to `TRUSTED_PROXY_CIDRS`; only then does it consider a validated forwarded-address chain. Uvicorn is configured not to rewrite the direct peer from forwarded headers. The current Compose API port binds to localhost and no reverse proxy is configured. Before introducing public ingress, configure Uvicorn/application trust with only the proxy's exact source CIDRs, ensure the proxy overwrites or correctly appends `X-Forwarded-For`, and test the real proxy chain. Never include general client or Compose-network ranges as trusted proxies. Limits and classification slots are process-local and assume one API process; multiple workers or replicas multiply the effective allowance.
 
 Submit a lead to `POST /leads` with required `full_name` and `email`, and optional `company`, `phone`, and `message` fields. For example:
 
@@ -77,9 +101,27 @@ Only the customer message is sent to the selected AI provider. Both providers us
 
 ## n8n Workflow 001
 
-The importable workflow is `workflows/n8n/workflow_001_new_lead_processing.json`. Set `N8N_NEW_LEAD_WEBHOOK_URL` to the internal n8n production webhook URL (default `http://n8n:5678/webhook/leadflow-new-lead`). The API writes a `lead.created` event to a PostgreSQL outbox in the same transaction as the lead. A background dispatcher posts the event and retries failed deliveries with backoff; `GET /leads/{lead_id}/workflow-delivery` shows the delivery state and safe error code. n8n retrieves the complete lead from `GET /leads/{lead_id}` and records one follow-up action through `POST /leads/{lead_id}/follow-ups`. The database unique key makes workflow retries idempotent, and the API rejects a follow-up status that does not match the stored human-review flag.
+The importable workflow is `workflows/n8n/workflow_001_new_lead_processing.json`. Set `N8N_NEW_LEAD_WEBHOOK_URL` to the internal n8n production webhook URL (default `http://n8n:5678/webhook/leadflow-new-lead`). The API writes a `lead.created` event to a PostgreSQL outbox in the same transaction as the lead. A background dispatcher posts the event and retries failed deliveries with backoff; `GET /leads/{lead_id}/workflow-delivery` shows the delivery state and safe error code. Workflow 001 retrieves only the lead ID and classification routing fields from `GET /internal/workflow/leads/{lead_id}` using the dedicated workflow key, then records one follow-up action through `POST /leads/{lead_id}/follow-ups`. The database unique key makes workflow retries idempotent, and the API rejects a follow-up status that does not match the stored human-review flag.
 
-To install it, open the local n8n editor, choose **Workflows → Import from File**, select the JSON export, save it, and publish/activate the workflow. The production webhook is `http://localhost:${N8N_PORT:-5678}/webhook/leadflow-new-lead`; the API uses the internal URL above. The two notification nodes are mock-only and send nothing. A review lead is recorded as `pending_human_review`; a normal lead is recorded as `queued`. Neither status promises a response time or appointment. Malformed webhook bodies receive HTTP 400; API/follow-up failures are visible in n8n executions and remain pending in the API outbox for retry.
+The production webhook is `http://localhost:${N8N_PORT:-5678}/webhook/leadflow-new-lead`; the API uses the internal URL above. The two notification nodes are mock-only and send nothing. A review lead is recorded as `pending_human_review`; a normal lead is recorded as `queued`. Neither status promises a response time or appointment. Malformed webhook bodies receive HTTP 400; API/follow-up failures are visible in n8n executions and remain pending in the API outbox for retry. When updating an already-active workflow, edit the existing workflow in place; do not import over it, since an import can replace live workflow settings or credential bindings.
+
+The export configures `saveExecutionProgress=false` and `saveManualExecutions=false`. It changes the fetch node to **Fetch Workflow Routing Data**, which calls the narrow endpoint and emits only the lead ID and review-route boolean into subsequent workflow nodes. Its minimal API response contains `id`, `lead_type`, `urgency`, `intent`, `requires_human_review`, and `confidence`; no contact or message fields are returned.
+
+### n8n execution retention and privacy
+
+Compose explicitly configures n8n to save no successful execution payloads, save failed executions, disable execution-progress and manual-execution saving, prune execution data after 336 hours (14 days), and cap retained records at 2,000. The age and count caps are shared limits; whichever is reached first can remove older records, so a high failure volume can shorten troubleshooting history. Pruning is enabled and requires no schema migration.
+
+Production workflow concurrency is limited to 5. This limit applies to this n8n instance; it is not a distributed deployment-wide limit. Multiple n8n replicas can each use their own configured capacity. The current installation uses one n8n instance. Workflow timeout configuration remains unchanged so Workflow 002's delayed retry behavior is not interrupted.
+
+Failed execution records can contain node input/output or error context. Keep n8n editor and database access restricted and avoid copying customer data into tickets or logs. Successful execution data is not saved under the configured policy; Workflow 001 also disables its workflow-level progress saving. These controls reduce future retained data but do not erase existing records immediately or remove copies in backups. PostgreSQL backups and snapshots can retain old execution data after n8n pruning; set and verify secure backup expiration and access controls separately. Preserve the n8n PostgreSQL database, `n8n_data` volume, and `N8N_ENCRYPTION_KEY` for recovery of workflow definitions and encrypted credentials.
+
+Safe live update steps (not performed by this implementation):
+
+1. Back up the n8n PostgreSQL database and `n8n_data` volume and verify both backups. Preserve the existing `N8N_ENCRYPTION_KEY` securely and separately; it is required to recover encrypted credentials. Do not change the database, volume, encryption key, or credentials.
+2. Deploy the API and Compose configuration in a planned maintenance window. The API must be healthy and the new endpoint available before changing Workflow 001.
+3. In the existing active workflow, change only the fetch node URL to `http://api:8000/internal/workflow/leads/{{$json.lead_id}}` using n8n's expression syntax. Keep the existing HTTP Header Auth credential selected on that node and on **Record Idempotent Follow-up**. The selected credential must send `X-LeadFlow-Workflow-Key`; never paste the key into a node, expression, export, or request body. The CRM key is not valid for this endpoint.
+4. Turn off **Save execution progress** and **Save manual executions** in Workflow 001 settings to match the repository export and retention policy. Preserve the webhook path `leadflow-new-lead`, all connections and other node behavior, other settings, credentials, and the current activation state. Do not import the export over the active workflow.
+5. Run synthetic tests through the existing webhook: verify both the review and normal routes, follow-up creation, and that only the normal `queued` route calls Workflow 002. Confirm no PII appears in the workflow's node data and that failures remain visible for troubleshooting. If any check fails, restore the previously backed-up workflow configuration without changing credentials.
 
 ## Internal CRM endpoints
 

@@ -4,8 +4,10 @@ import { api } from './api'
 import type { Count, LeadDetail, LeadPage, LeadRow, Overview } from './types'
 import { usePolling } from './usePolling'
 import AnalyticsPage from './AnalyticsPage'
+import { useAuth } from './AuthProvider'
+import { ChangePasswordPage, LoginPage, UserManagementPage } from './AuthScreens'
 
-type Section = 'overview' | 'leads' | 'analytics'
+type Section = 'overview' | 'leads' | 'analytics' | 'users'
 type Theme = 'light' | 'dark'
 
 function Icon({ name, size = 19 }: { name: string; size?: number }) {
@@ -178,6 +180,7 @@ function Info({ label, value }: { label: string; value: string | null | undefine
 }
 
 function App() {
+  const auth = useAuth()
   const [theme, setTheme] = useState<Theme>(() => {
     const saved = localStorage.getItem('leadflow-theme')
     if (saved === 'light' || saved === 'dark') return saved
@@ -185,10 +188,14 @@ function App() {
   })
   const [section, setSection] = useState<Section>('overview')
   const [selectedLead, setSelectedLead] = useState('')
+  const [showPassword, setShowPassword] = useState(false)
   useEffect(() => {
     document.documentElement.dataset.theme = theme
     localStorage.setItem('leadflow-theme', theme)
   }, [theme])
+  if (auth.loading) return <main className="auth-page"><div className="auth-loading"><span className="spinner"/>Checking your session…</div></main>
+  if (!auth.user) return <LoginPage />
+  if (auth.user.must_change_password) return <ChangePasswordPage forced onDone={() => undefined} />
   const openLead = (id: string) => {
     if (!id) { setSelectedLead(''); setSection('leads'); return }
     setSelectedLead(id)
@@ -196,11 +203,11 @@ function App() {
   const backToLeads = () => { setSelectedLead(''); setSection('leads') }
   return <div className="app-shell">
     <aside className="sidebar"><div className="brand"><span className="brand-mark"><Icon name="spark" size={21}/></span><span>leadflow<span className="brand-ai">.ai</span></span></div>
-      <div className="workspace-label">WORKSPACE</div><nav aria-label="Main navigation"><button className={`nav-item ${section === 'overview' && !selectedLead ? 'active' : ''}`} onClick={() => { setSection('overview'); setSelectedLead('') }}><Icon name="grid"/>Overview</button><button className={`nav-item ${section === 'leads' || selectedLead ? 'active' : ''}`} onClick={() => { setSection('leads'); setSelectedLead('') }}><Icon name="users"/>Leads<span className="nav-arrow"><Icon name="chevron" size={15}/></span></button><button className={`nav-item ${section === 'analytics' && !selectedLead ? 'active' : ''}`} onClick={() => { setSection('analytics'); setSelectedLead('') }}><Icon name="chart"/>Analytics</button></nav>
+      <div className="workspace-label">WORKSPACE</div><nav aria-label="Main navigation"><button className={`nav-item ${section === 'overview' && !selectedLead ? 'active' : ''}`} onClick={() => { setSection('overview'); setSelectedLead('') }}><Icon name="grid"/>Overview</button><button className={`nav-item ${section === 'leads' || selectedLead ? 'active' : ''}`} onClick={() => { setSection('leads'); setSelectedLead('') }}><Icon name="users"/>Leads<span className="nav-arrow"><Icon name="chevron" size={15}/></span></button><button className={`nav-item ${section === 'analytics' && !selectedLead ? 'active' : ''}`} onClick={() => { setSection('analytics'); setSelectedLead('') }}><Icon name="chart"/>Analytics</button>{auth.user.role === 'admin' && <button className={`nav-item ${section === 'users' && !selectedLead ? 'active' : ''}`} onClick={() => { setSection('users'); setSelectedLead('') }}><Icon name="users"/>Staff accounts</button>}</nav>
       <div className="sidebar-bottom"><div className="system-card"><span className="system-indicator"><i/></span><div><strong>Local workspace</strong><small>FastAPI data source</small></div></div><button className="theme-toggle" onClick={() => setTheme((value) => value === 'light' ? 'dark' : 'light')} aria-label={`Switch to ${theme === 'light' ? 'dark' : 'light'} mode`}><span className="theme-toggle-icon"><Icon name={theme === 'light' ? 'moon' : 'sun'} size={17}/></span><span>{theme === 'light' ? 'Dark mode' : 'Light mode'}</span><span className={`toggle-track ${theme === 'dark' ? 'on' : ''}`}><i/></span></button><div className="sidebar-foot">LEADFLOW AI <span>·</span> LOCAL</div></div>
     </aside>
-    <main className="main-area"><header className="topbar"><div className="breadcrumb">Workspace <Icon name="chevron" size={14}/><strong>{selectedLead ? 'Lead details' : section === 'overview' ? 'Overview' : section === 'analytics' ? 'Analytics' : 'Leads'}</strong></div><div className="topbar-right"><span className="local-badge"><i/> Local environment</span><span className="user-avatar">LF</span></div></header>
-      <div className="content-area">{selectedLead ? <DetailPage id={selectedLead} onBack={backToLeads}/> : section === 'overview' ? <OverviewPage onOpenLead={openLead}/> : section === 'analytics' ? <AnalyticsPage/> : <LeadsPage onOpenLead={openLead}/>}</div>
+    <main className="main-area"><header className="topbar"><div className="breadcrumb">Workspace <Icon name="chevron" size={14}/><strong>{showPassword ? 'Change password' : selectedLead ? 'Lead details' : section === 'overview' ? 'Overview' : section === 'analytics' ? 'Analytics' : section === 'users' ? 'Staff accounts' : 'Leads'}</strong></div><div className="topbar-right"><span className="user-label">{auth.user.display_name}</span><button className="text-button topbar-action" onClick={() => { setShowPassword(false); void auth.logout() }}>Sign out</button><button className="text-button topbar-action" onClick={() => { setSelectedLead(''); setShowPassword(true) }}>Password</button></div></header>
+      <div className="content-area">{showPassword ? <ChangePasswordPage forced={false} onDone={() => setShowPassword(false)}/> : selectedLead ? <DetailPage id={selectedLead} onBack={backToLeads}/> : section === 'overview' ? <OverviewPage onOpenLead={openLead}/> : section === 'analytics' ? <AnalyticsPage/> : section === 'users' && auth.user.role === 'admin' ? <UserManagementPage/> : <LeadsPage onOpenLead={openLead}/>}</div>
     </main>
   </div>
 }

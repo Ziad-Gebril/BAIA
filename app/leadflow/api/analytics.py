@@ -4,7 +4,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
-from leadflow.api.dashboard import require_dashboard_access
+from leadflow.api.auth_dependencies import require_dashboard_access
 from leadflow.api.schemas import CrmPerformanceResponse, LeadTrendsResponse
 from leadflow.db import analytics as analytics_db
 from leadflow.db.connection import DatabaseUnavailableError

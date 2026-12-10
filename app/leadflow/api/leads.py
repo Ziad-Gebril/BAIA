@@ -2,8 +2,16 @@
 
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 
+from leadflow.api.auth_dependencies import (
+    AuthPrincipal,
+    WorkflowPrincipal,
+    require_dashboard_access,
+    require_user_or_workflow,
+    require_user_or_workflow_csrf,
+    validate_session_csrf,
+)
 from leadflow.api.schemas import (
     FollowUpCreate,
     FollowUpResponse,
@@ -14,6 +22,7 @@ from leadflow.api.schemas import (
 from leadflow.db.connection import DatabaseUnavailableError
 from leadflow.db.leads import DuplicateLeadError
 from leadflow.db.leads import get_lead
+from leadflow.services.intake_protection import ClassificationCapacityExceeded
 from leadflow.db.workflows import (
     FollowUpRouteConflictError,
     LeadNotFoundError,
@@ -35,6 +44,12 @@ def submit_lead(lead: LeadCreate) -> LeadResponse:
             status_code=status.HTTP_409_CONFLICT,
             detail="A lead with this email address already exists.",
         ) from error
+    except ClassificationCapacityExceeded as error:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Lead classification is temporarily at capacity. Please retry shortly.",
+            headers={"Retry-After": "2"},
+        ) from error
     except DatabaseUnavailableError as error:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -42,7 +57,11 @@ def submit_lead(lead: LeadCreate) -> LeadResponse:
         ) from error
 
 
-@router.get("/{lead_id}", response_model=LeadResponse)
+@router.get(
+    "/{lead_id}",
+    response_model=LeadResponse,
+    dependencies=[Depends(require_user_or_workflow)],
+)
 def retrieve_lead(lead_id: UUID) -> LeadResponse:
     """Fetch stored lead fields and its separate classification by UUID."""
     try:
@@ -69,8 +88,12 @@ def record_follow_up(
     lead_id: UUID,
     follow_up: FollowUpCreate,
     response: Response,
+    request: Request,
+    principal: AuthPrincipal | WorkflowPrincipal = Depends(require_user_or_workflow_csrf),
 ) -> FollowUpResponse:
     """Record one mock follow-up and enforce the human-review branch server-side."""
+    if isinstance(principal, AuthPrincipal):
+        validate_session_csrf(request, principal)
     try:
         result = create_follow_up_action(
             lead_id=lead_id,
@@ -103,6 +126,7 @@ def record_follow_up(
 @router.get(
     "/{lead_id}/workflow-delivery",
     response_model=WorkflowDeliveryResponse,
+    dependencies=[Depends(require_dashboard_access)],
 )
 def workflow_delivery_status(lead_id: UUID) -> WorkflowDeliveryResponse:
     """Expose durable webhook delivery state and a safe error code for operators."""

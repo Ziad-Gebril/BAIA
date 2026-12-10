@@ -6,6 +6,7 @@ import unittest
 from datetime import date, datetime, timezone
 from unittest.mock import patch
 
+from auth_test_support import TEST_TOKEN, asgi_request as authenticated_request
 from leadflow.db import analytics as analytics_db
 from leadflow.db.connection import DatabaseUnavailableError
 from leadflow.main import app
@@ -15,36 +16,8 @@ AS_OF = datetime(2026, 12, 10, 15, 30, tzinfo=timezone.utc)
 
 
 def asgi_request(method: str, target: str) -> tuple[int, dict[str, object]]:
-    async def run() -> tuple[int, dict[str, object]]:
-        sent: list[dict[str, object]] = []
-        consumed = False
-
-        async def receive() -> dict[str, object]:
-            nonlocal consumed
-            if not consumed:
-                consumed = True
-                return {"type": "http.request", "body": b"", "more_body": False}
-            return {"type": "http.disconnect"}
-
-        async def send(message: dict[str, object]) -> None:
-            sent.append(message)
-
-        path, _, query = target.partition("?")
-        scope = {
-            "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
-            "method": method, "scheme": "http", "path": path,
-            "raw_path": path.encode(), "query_string": query.encode(), "root_path": "",
-            "headers": [(b"host", b"testserver")], "client": ("test-client", 1),
-            "server": ("testserver", 80),
-        }
-        await app(scope, receive, send)
-        start = next(item for item in sent if item["type"] == "http.response.start")
-        content = b"".join(
-            item.get("body", b"") for item in sent if item["type"] == "http.response.body"
-        )
-        return int(start["status"]), json.loads(content or b"{}")
-
-    return asyncio.run(run())
+    status_code, payload, _ = authenticated_request(method, target, token=TEST_TOKEN)
+    return status_code, payload
 
 
 def trend_row(

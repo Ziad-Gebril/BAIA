@@ -4,6 +4,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
+from leadflow.api.auth_dependencies import require_dashboard_access
 from leadflow.api.schemas import (
     DashboardLeadDetail,
     DashboardLeadListResponse,
@@ -11,15 +12,6 @@ from leadflow.api.schemas import (
 )
 from leadflow.db import dashboard as dashboard_db
 from leadflow.db.connection import DatabaseUnavailableError
-
-
-def require_dashboard_access() -> None:
-    """Single access-control boundary for dashboard routes.
-
-    Version 1 relies on the API's loopback-only host binding. Replace this
-    dependency with the deployment's authenticated principal check before
-    exposing dashboard routes beyond the local development machine.
-    """
 
 
 router = APIRouter(

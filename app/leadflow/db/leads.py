@@ -19,6 +19,21 @@ class DuplicateLeadError(Exception):
     """Raised when a lead with the same normalized email already exists."""
 
 
+def lead_exists_by_email(normalized_email: str) -> bool:
+    """Check for an existing normalized email before an expensive AI call."""
+    try:
+        with connect() as connection:
+            row = connection.execute(
+                "SELECT EXISTS (SELECT 1 FROM leads WHERE lower(email) = %s)",
+                (normalized_email,),
+            ).fetchone()
+    except psycopg.Error as error:
+        if is_database_unavailable(error):
+            raise DatabaseUnavailableError from error
+        raise
+    return bool(row[0])
+
+
 def create_lead(
     full_name: str,
     email: str,
@@ -125,3 +140,28 @@ def get_lead(lead_id: UUID) -> dict[str, Any] | None:
         for key in ("lead_type", "urgency", "intent", "summary", "requires_human_review", "confidence", "source", "model")
     }
     return result
+
+
+def get_workflow_lead(lead_id: UUID) -> dict[str, Any] | None:
+    """Return only the identity and classification fields required by Workflow 001."""
+    try:
+        with connect() as connection:
+            row = connection.execute(
+                """
+                SELECT l.id, c.lead_type, c.urgency, c.intent,
+                       c.requires_human_review, c.confidence
+                FROM leads AS l
+                JOIN lead_classifications AS c ON c.lead_id = l.id
+                WHERE l.id = %s
+                """,
+                (lead_id,),
+            ).fetchone()
+    except psycopg.Error as error:
+        if is_database_unavailable(error):
+            raise DatabaseUnavailableError from error
+        raise
+
+    if row is None:
+        return None
+    keys = ("id", "lead_type", "urgency", "intent", "requires_human_review", "confidence")
+    return dict(zip(keys, row, strict=True))
