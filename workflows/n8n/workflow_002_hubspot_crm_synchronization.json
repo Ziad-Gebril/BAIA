@@ -1,0 +1,309 @@
+{
+  "name": "Workflow 002 - HubSpot CRM Synchronization",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "leadflow-crm-sync",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "id": "53c564cb-f15e-4604-bbea-71f152da10bb",
+      "name": "CRM Sync Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [0, 300],
+      "webhookId": "12a5d649-d8a5-4c4d-9bde-4e04cd0101e2"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const input = $input.first().json;\nconst body = input.body ?? input;\nconst uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;\nconst valid = body && typeof body.lead_id === 'string' && uuid.test(body.lead_id);\nreturn [{ json: { valid, lead_id: valid ? body.lead_id : null } }];"
+      },
+      "id": "db730817-8bc9-49c3-883a-c8bd38ad8e63",
+      "name": "Validate CRM Sync Event",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [220, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "0e42cd53-8b58-49fa-9362-b5202097276c",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "49d09dab-cdd4-4eb9-baf0-b43f08cce8b7",
+      "name": "CRM Event Is Valid",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [440, 300]
+    },
+    {
+      "parameters": {
+        "errorMessage": "CRM sync event was invalid; inspect the sanitized execution input."
+      },
+      "id": "b1d24d56-b5e6-4c3a-99c6-86be2da658f2",
+      "name": "Reject Invalid CRM Event",
+      "type": "n8n-nodes-base.stopAndError",
+      "typeVersion": 1,
+      "position": [680, 500]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'http://api:8000/internal/leads/' + $json.lead_id + '/crm-sync' }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "json"
+            }
+          },
+          "timeout": 35000
+        }
+      },
+      "id": "fe40b6f7-9775-4128-9555-637c61bc5041",
+      "name": "Call FastAPI CRM Sync",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [680, 180],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const leadId = $items('Validate CRM Sync Event')[0].json.lead_id;\nreturn [{ json: { lead_id: leadId, sync_status: 'failed_permanent', error_code: 'internal_api_request_failed', attempt_count: 0, next_retry_at: null, hubspot_contact_id: null, requires_operator: true } }];"
+      },
+      "id": "fd557e76-0d1e-4baa-b506-3a548091373b",
+      "name": "Sanitize FastAPI Request Failure",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [900, 500]
+    },
+    {
+      "parameters": {
+        "errorMessage": "FastAPI CRM sync request failed; inspect the safe status and error code, then retry deliberately."
+      },
+      "id": "a8dd5b98-1a45-47d7-a1a8-80bbb4408811",
+      "name": "Surface FastAPI Request Failure",
+      "type": "n8n-nodes-base.stopAndError",
+      "typeVersion": 1,
+      "position": [1120, 500]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const response = $input.first().json ?? {};\nconst leadId = $items('Validate CRM Sync Event')[0].json.lead_id;\nconst allowed = new Set(['synced', 'held_for_review', 'retrying', 'auth_error', 'failed_permanent', 'retry_exhausted']);\nlet syncStatus = response.sync_status;\nlet errorCode = typeof response.error_code === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(response.error_code) ? response.error_code : null;\nconst attemptCount = Number.isInteger(response.attempt_count) && response.attempt_count >= 0 ? response.attempt_count : 0;\nlet nextRetryAt = typeof response.next_retry_at === 'string' && Number.isFinite(Date.parse(response.next_retry_at)) ? response.next_retry_at : null;\nif (!allowed.has(syncStatus)) { syncStatus = 'failed_permanent'; errorCode = 'invalid_sync_response'; }\nif (syncStatus === 'retrying' && attemptCount >= 8) { syncStatus = 'retry_exhausted'; errorCode = errorCode ?? 'retry_limit_exceeded'; nextRetryAt = null; }\nif (syncStatus === 'retrying' && nextRetryAt === null) { syncStatus = 'failed_permanent'; errorCode = 'retry_schedule_invalid'; }\nconst requiresOperator = ['auth_error', 'failed_permanent', 'retry_exhausted'].includes(syncStatus);\nreturn [{ json: { lead_id: leadId, sync_status: syncStatus, hubspot_contact_id: typeof response.hubspot_contact_id === 'string' ? response.hubspot_contact_id : null, attempt_count: attemptCount, next_retry_at: nextRetryAt, error_code: errorCode, requires_operator: requiresOperator } }];"
+      },
+      "id": "a40c0468-d50a-4ed2-ab45-fd5a90ced8be",
+      "name": "Normalize CRM Sync Result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [900, 180]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "1028b712-a1fb-44e6-9646-b7536b0c78aa",
+              "leftValue": "={{ $json.sync_status }}",
+              "rightValue": "retrying",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "693a8d0b-f3d2-483f-9b6d-4621ac62b02e",
+      "name": "CRM Sync Is Retryable",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [1120, 180]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "565c1007-6442-4e98-8755-3ea2b8e24caa",
+              "leftValue": "={{ $json.attempt_count }}",
+              "rightValue": 8,
+              "operator": {
+                "type": "number",
+                "operation": "lt"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "0688a440-1e6b-46ec-b646-c693feb3c855",
+      "name": "Retry Budget Remains",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [1340, 80]
+    },
+    {
+      "parameters": {
+        "resume": "specificTime",
+        "dateTime": "={{ $json.next_retry_at }}"
+      },
+      "id": "9de708b3-5913-4a3f-94ce-9e7c7b5b8449",
+      "name": "Wait Until FastAPI Retry Time",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.2,
+      "position": [1560, 0]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "3a7dcde4-2615-4ba7-9c65-f591cc347a95",
+              "leftValue": "={{ $json.requires_operator }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "f632fed3-4e60-44c5-ae3b-b4a10a42c6db",
+      "name": "CRM Sync Needs Operator",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [1340, 300]
+    },
+    {
+      "parameters": {
+        "errorMessage": "CRM synchronization needs operator review; inspect only the safe sync status and error code."
+      },
+      "id": "5913d64d-f2a2-4ac0-93d3-d8e19417f60d",
+      "name": "Surface CRM Sync Failure",
+      "type": "n8n-nodes-base.stopAndError",
+      "typeVersion": 1,
+      "position": [1560, 380]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const result = $input.first().json;\nreturn [{ json: { lead_id: result.lead_id, sync_status: result.sync_status, hubspot_contact_id: result.hubspot_contact_id, attempt_count: result.attempt_count, next_retry_at: result.next_retry_at, error_code: result.error_code } }];"
+      },
+      "id": "093d2fe0-d445-4cbe-aee9-67c381234da4",
+      "name": "Return Safe CRM Sync Result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1560, 260]
+    }
+  ],
+  "connections": {
+    "CRM Sync Webhook": {
+      "main": [[{"node": "Validate CRM Sync Event", "type": "main", "index": 0}]]
+    },
+    "Validate CRM Sync Event": {
+      "main": [[{"node": "CRM Event Is Valid", "type": "main", "index": 0}]]
+    },
+    "CRM Event Is Valid": {
+      "main": [
+        [{"node": "Call FastAPI CRM Sync", "type": "main", "index": 0}],
+        [{"node": "Reject Invalid CRM Event", "type": "main", "index": 0}]
+      ]
+    },
+    "Call FastAPI CRM Sync": {
+      "main": [
+        [{"node": "Normalize CRM Sync Result", "type": "main", "index": 0}],
+        [{"node": "Sanitize FastAPI Request Failure", "type": "main", "index": 0}]
+      ]
+    },
+    "Sanitize FastAPI Request Failure": {
+      "main": [[{"node": "Surface FastAPI Request Failure", "type": "main", "index": 0}]]
+    },
+    "Normalize CRM Sync Result": {
+      "main": [[{"node": "CRM Sync Is Retryable", "type": "main", "index": 0}]]
+    },
+    "CRM Sync Is Retryable": {
+      "main": [
+        [{"node": "Retry Budget Remains", "type": "main", "index": 0}],
+        [{"node": "CRM Sync Needs Operator", "type": "main", "index": 0}]
+      ]
+    },
+    "Retry Budget Remains": {
+      "main": [
+        [{"node": "Wait Until FastAPI Retry Time", "type": "main", "index": 0}],
+        [{"node": "Surface CRM Sync Failure", "type": "main", "index": 0}]
+      ]
+    },
+    "Wait Until FastAPI Retry Time": {
+      "main": [[{"node": "Call FastAPI CRM Sync", "type": "main", "index": 0}]]
+    },
+    "CRM Sync Needs Operator": {
+      "main": [
+        [{"node": "Surface CRM Sync Failure", "type": "main", "index": 0}],
+        [{"node": "Return Safe CRM Sync Result", "type": "main", "index": 0}]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "saveExecutionProgress": true
+  },
+  "versionId": "0a5ce74a-9cae-4dd7-b9c9-18c0147aa2c4",
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": []
+}

@@ -281,8 +281,29 @@ class HubSpotSyncTests(unittest.TestCase):
         client = HubSpotClient("test", transport=transport)
         from concurrent.futures import ThreadPoolExecutor
 
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            results = list(pool.map(lambda _: self.invoke(db, client), range(2)))
+        # Patch the shared service dependencies once around both workers. Calling
+        # self.invoke in each thread patched module globals concurrently, which
+        # could briefly restore the real SQL lock function between the patches.
+        with (
+            patch.object(hubspot_sync, "connect", return_value=db),
+            patch.object(hubspot_sync, "lock_crm_sync_record", return_value=db.record),
+            patch.object(
+                hubspot_sync,
+                "update_crm_sync_state",
+                side_effect=lambda _connection, **values: db.record.update(
+                    {key: value for key, value in values.items() if key != "lead_id"}
+                ),
+            ),
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            results = list(
+                pool.map(
+                    lambda _: hubspot_sync.sync_lead_to_hubspot(
+                        self.lead_id, client=client, now=self.now
+                    ),
+                    range(2),
+                )
+            )
         self.assertTrue(all(result["sync_status"] == "synced" for result in results))
         self.assertEqual(sum(call[0] == "POST" for call in transport.calls), 1)
 

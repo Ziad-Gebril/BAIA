@@ -24,7 +24,7 @@ openssl rand -hex 32
 
 Do not commit `.env`. Keep the encryption key safe and backed up: n8n uses it to protect stored credentials. The sample ports bind to `127.0.0.1` so they are not directly exposed to the network. For remote access, use an SSH tunnel or configure a TLS reverse proxy and update the n8n public URL settings accordingly.
 
-For AI classification, set `OPENAI_API_KEY` in `.env`. `OPENAI_MODEL` defaults to `gpt-6-luna`, a cost-efficient model that supports Structured Outputs. Without a configured or available OpenAI API, intake still saves the lead with an `unknown` classification routed for human review.
+AI classification uses the OpenAI provider by default. Set `AI_PROVIDER=openai` and configure `OPENAI_API_KEY`; `OPENAI_MODEL` defaults to `gpt-6-luna`. For temporary Groq use, set `AI_PROVIDER=groq`, configure `GROQ_API_KEY`, and optionally set `GROQ_MODEL` (default `openai/gpt-oss-20b`). The Groq model must support strict JSON Schema output. Provider selection is explicit: BAIA does not fall back to the other provider. If the selected provider is unconfigured or unavailable, intake still saves the lead with an `unknown` classification routed for human review. Keep `.env` local and never put API keys in workflow exports.
 
 ## Start
 
@@ -63,9 +63,9 @@ Submit a lead to `POST /leads` with required `full_name` and `email`, and option
 }
 ```
 
-Successful submissions return HTTP `201` with a UUID, creation timestamp, and structured classification fields: `lead_type`, `urgency`, `intent`, `summary`, `requires_human_review`, and `confidence`. HVAC `lead_type` is restricted server-side to `repair`, `installation`, `replacement`, `maintenance`, `quote`, `other`, or `unknown`. Urgency values are `low`, `medium`, `high`, or `unknown`; intent uses a fixed set that includes `service_request`, `quote_request`, `product_inquiry`, and `unknown`. Confidence below `0.7`, unknown labels, or the model's review flag route the lead to human review. If the message is missing or OpenAI is unavailable, intake still succeeds with unknown labels and human review required. Invalid fields return HTTP `422`; a duplicate normalized email returns HTTP `409`.
+Successful submissions return HTTP `201` with a UUID, creation timestamp, and structured classification fields: `lead_type`, `urgency`, `intent`, `summary`, `requires_human_review`, and `confidence`. HVAC `lead_type` is restricted server-side to `repair`, `installation`, `replacement`, `maintenance`, `quote`, `other`, or `unknown`. Urgency values are `low`, `medium`, `high`, or `unknown`; intent uses a fixed set that includes `service_request`, `quote_request`, `product_inquiry`, and `unknown`. Confidence below `0.7`, unknown labels, or the model's review flag route the lead to human review. If the message is missing or the selected AI provider is unavailable, intake still succeeds with unknown labels and human review required. Invalid fields return HTTP `422`; a duplicate normalized email returns HTTP `409`.
 
-Only the customer message is sent to OpenAI. The prompt treats it as untrusted data and instructs the model to use only stated facts, with no invented prices, quotes, availability, appointment times, or timelines. The original submitted fields are stored in `leads.original_submission` as a JSONB snapshot. Classification is stored separately in `lead_classifications` and does not overwrite the lead fields or snapshot. The confidence score is model-estimated and should not be treated as a calibrated probability.
+Only the customer message is sent to the selected AI provider. Both providers use the same prompt safeguards and application-side classification validation. The original submitted fields are stored in `leads.original_submission` as a JSONB snapshot. Classification is stored separately in `lead_classifications` and does not overwrite the lead fields or snapshot. The confidence score is model-estimated and should not be treated as a calibrated probability.
 
 ## n8n Workflow 001
 
@@ -75,7 +75,23 @@ To install it, open the local n8n editor, choose **Workflows → Import from Fil
 
 ## Internal CRM endpoints
 
-The internal endpoints `POST /internal/leads/{lead_id}/crm-sync` and `GET /internal/leads/{lead_id}/crm-sync` require the `X-LeadFlow-Internal-Key` header. Set `LEADFLOW_INTERNAL_API_KEY` in the ignored local `.env` to a separate random value (for example, generate one with `openssl rand -hex 32`). It is separate from `HUBSPOT_SERVICE_KEY`, is passed only to FastAPI, and is never included in a workflow export. Authentication fails closed while the variable is unset. The POST endpoint reuses the server-side CRM eligibility and idempotency rules; human-review leads remain held. The GET endpoint reports persisted state and safe error codes without contacting HubSpot. Do not configure this header in n8n until its credential handling is explicitly set up.
+The internal endpoints `POST /internal/leads/{lead_id}/crm-sync` and `GET /internal/leads/{lead_id}/crm-sync` require the `X-LeadFlow-Internal-Key` header. Set `LEADFLOW_INTERNAL_API_KEY` in the ignored local `.env` to a separate random value (for example, generate one with `openssl rand -hex 32`). It is separate from `HUBSPOT_SERVICE_KEY`, is passed only to FastAPI, and is never included in a workflow export. Authentication fails closed while the variable is unset. The POST endpoint reuses the server-side CRM eligibility and idempotency rules; human-review leads remain held. The GET endpoint reports persisted state and safe error codes without contacting HubSpot. Configure n8n through its encrypted credential store as described below, not by adding the key to a workflow.
+
+## n8n Workflow 002: HubSpot CRM Synchronization
+
+The importable workflow is `workflows/n8n/workflow_002_hubspot_crm_synchronization.json`. Workflow 001 calls its `leadflow-crm-sync` webhook only after the existing follow-up action succeeds with status `queued`; the human-review branch does not call Workflow 002. The webhook receives only the LeadFlow UUID. It responds immediately, then Workflow 002 calls FastAPI's authenticated CRM sync endpoint. FastAPI remains responsible for eligibility, HubSpot requests, state persistence, and duplicate-contact protection.
+
+Before activating Workflow 002, create its credential in n8n:
+
+1. In n8n, open **Credentials → Create new → HTTP Header Auth**.
+2. Name it `LeadFlow Internal API Header`.
+3. Set the header name to `X-LeadFlow-Internal-Key` and the value to the local `LEADFLOW_INTERNAL_API_KEY` from `.env`.
+4. Save the credential. In the imported Workflow 002, open **Call FastAPI CRM Sync** and select this credential under **Authentication → Generic Credential Type → HTTP Header Auth**.
+5. Save and activate Workflow 002. Then update/activate Workflow 001 from its revised export so its normal queued path calls the now-active webhook. Keep Workflow 001's existing webhook path `leadflow-new-lead` unchanged.
+
+The key is not part of either workflow export, node parameters, or request body. Do not paste it into an HTTP header field, Code node, or workflow variable. n8n keeps it in its encrypted credential store; FastAPI remains the only service receiving the key from Compose. The workflow reduces execution data to lead UUIDs and safe CRM status fields.
+
+Workflow 002 completes for `synced` and `held_for_review`. For `retrying`, it waits until FastAPI's persisted `next_retry_at`, calls FastAPI again, and stops at FastAPI's eight-attempt limit. `auth_error`, `failed_permanent`, and `retry_exhausted` surface as failed n8n executions with safe status/error codes. Failed HTTP requests to FastAPI receive at most three node-level attempts before the execution fails visibly. Replaying an event is safe: the API reuses the stored HubSpot contact ID or reconciles by normalized email. If Workflow 002 has not been configured and activated, leave the revised Workflow 001 inactive; once deployed, an unavailable Workflow 002 webhook causes Workflow 001 to fail so the PostgreSQL outbox can retry, while the idempotent follow-up remains unchanged.
 
 ## Stop
 
@@ -90,7 +106,7 @@ This stops and removes the containers while preserving the named PostgreSQL and 
 - `app/leadflow/`: FastAPI application and future API, service, integration, and database modules.
 - `docker/postgres/init/`: one-time initialization for the separate n8n database role and database.
 - `workflows/n8n/`: location for future exported n8n workflows; no business workflows are included yet.
-- `migrations/`: location for future PostgreSQL schema migrations.
+- `migrations/`: versioned PostgreSQL schema migrations, applied by the API at startup (including migration 010, which allows `groq` as a classification source).
 - `docs/`: project documentation.
 - `pyproject.toml`: Python package metadata and FastAPI/Uvicorn dependencies.
 - `Dockerfile`: builds the API image.

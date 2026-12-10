@@ -11,8 +11,11 @@ services:
       DB_NAME: leadflow
       DB_USER: ${LEADFLOW_DB_USER:-leadflow}
       DB_PASSWORD: ${LEADFLOW_DB_PASSWORD:?Set LEADFLOW_DB_PASSWORD in .env}
+      AI_PROVIDER: ${AI_PROVIDER:-openai}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       OPENAI_MODEL: ${OPENAI_MODEL:-gpt-6-luna}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GROQ_MODEL: ${GROQ_MODEL:-openai/gpt-oss-20b}
       HUBSPOT_SERVICE_KEY: ${HUBSPOT_SERVICE_KEY:-}
       LEADFLOW_INTERNAL_API_KEY: ${LEADFLOW_INTERNAL_API_KEY:-}
       N8N_NEW_LEAD_WEBHOOK_URL: ${N8N_NEW_LEAD_WEBHOOK_URL:-http://n8n:5678/webhook/leadflow-new-lead}

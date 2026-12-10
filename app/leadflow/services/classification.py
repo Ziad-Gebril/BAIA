@@ -1,11 +1,16 @@
-"""Classification policy and uncertainty handling."""
+"""Classification provider selection, policy, and uncertainty handling."""
 
+import os
 from typing import Literal, get_args
 
 from openai import OpenAIError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from leadflow.integrations.openai_classifier import LeadType, classify_with_openai
+from leadflow.integrations.openai_classifier import (
+    LeadType,
+    classify_with_groq,
+    classify_with_openai,
+)
 
 REVIEW_CONFIDENCE_THRESHOLD = 0.7
 ALLOWED_LEAD_TYPES = frozenset(get_args(LeadType))
@@ -30,7 +35,7 @@ class ClassificationResult(BaseModel):
     summary: str
     requires_human_review: bool
     confidence: float = Field(ge=0, le=1)
-    source: Literal["openai", "fallback"]
+    source: Literal["openai", "groq", "fallback"]
     model: str
 
 
@@ -53,8 +58,14 @@ def classify_message(message: str | None) -> ClassificationResult:
         return _fallback("No customer message was provided; human review is required.")
 
     try:
-        model_result = classify_with_openai(message)
-    except (OpenAIError, ValidationError):
+        provider = os.getenv("AI_PROVIDER", "openai").strip().lower()
+        if provider == "openai":
+            model_result = classify_with_openai(message)
+        elif provider == "groq":
+            model_result = classify_with_groq(message)
+        else:
+            raise ValueError("Unsupported AI provider configuration")
+    except (OpenAIError, ValidationError, ValueError):
         return _fallback(
             "Automated classification was unavailable; review the original message."
         )
@@ -79,4 +90,4 @@ def classify_message(message: str | None) -> ClassificationResult:
     )
     result = fields.model_dump()
     result["requires_human_review"] = needs_review
-    return ClassificationResult(**result, source="openai", model=model)
+    return ClassificationResult(**result, source=provider, model=model)

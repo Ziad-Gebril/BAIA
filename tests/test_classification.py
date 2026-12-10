@@ -12,7 +12,10 @@ from starlette.requests import Request
 
 from leadflow.api.schemas import LeadCreate
 from leadflow.integrations.openai_classifier import (
+    DEFAULT_GROQ_MODEL,
     OpenAIClassification,
+    _groq_json_schema,
+    classify_with_groq,
     classify_with_openai,
 )
 from leadflow.services.classification import classify_message
@@ -250,6 +253,159 @@ class ClassificationTests(unittest.TestCase):
         response = asyncio.run(sanitized_validation_error(request, validation))
         self.assertNotIn(b"synthetic-sensitive-value", response.body)
         self.assertIn(b"Invalid value", response.body)
+
+
+class GroqClassificationTests(unittest.TestCase):
+    @patch.dict(os.environ, {"GROQ_API_KEY": "synthetic-groq-key"}, clear=True)
+    @patch("leadflow.integrations.openai_classifier.OpenAI")
+    def test_groq_client_uses_openai_sdk_and_groq_base_url(
+        self, sdk_client: object
+    ) -> None:
+        from leadflow.integrations.openai_classifier import _groq_client
+
+        _groq_client.cache_clear()
+        try:
+            _groq_client("synthetic-groq-key")
+            sdk_client.assert_called_once_with(  # type: ignore[attr-defined]
+                api_key="synthetic-groq-key",
+                base_url="https://api.groq.com/openai/v1",
+                timeout=20.0,
+                max_retries=1,
+            )
+        finally:
+            _groq_client.cache_clear()
+
+    @patch.dict(
+        os.environ,
+        {"GROQ_API_KEY": "synthetic-groq-key"},
+        clear=True,
+    )
+    @patch("leadflow.integrations.openai_classifier._groq_client")
+    def test_groq_uses_strict_schema_and_sends_only_message(
+        self, client: object
+    ) -> None:
+        parsed = classification()
+        client.return_value.chat.completions.create.return_value.choices = [  # type: ignore[attr-defined]
+            type(
+                "Choice",
+                (),
+                {"message": type("Message", (), {"content": parsed.model_dump_json()})()},
+            )()
+        ]
+        result = classify_with_groq("Only this customer message")
+        self.assertEqual(result, (parsed, DEFAULT_GROQ_MODEL))
+        call = client.return_value.chat.completions.create.call_args  # type: ignore[attr-defined]
+        self.assertEqual(call.kwargs["model"], DEFAULT_GROQ_MODEL)
+        self.assertEqual(call.kwargs["messages"][1]["content"], "Only this customer message")
+        self.assertEqual(call.kwargs["response_format"]["type"], "json_schema")
+        strict_schema = call.kwargs["response_format"]["json_schema"]
+        self.assertTrue(strict_schema["strict"])
+        self.assertEqual(strict_schema["schema"], _groq_json_schema())
+        self.assertNotIn("email", str(call.kwargs["messages"]))
+        self.assertNotIn("full_name", str(call.kwargs["messages"]))
+
+    def test_groq_schema_keeps_all_properties_required_and_validation_limits(self) -> None:
+        schema = _groq_json_schema()
+        self.assertEqual(set(schema["required"]), set(schema["properties"]))
+        self.assertIs(schema["additionalProperties"], False)
+        self.assertEqual(
+            schema["properties"]["lead_type"]["enum"],
+            ["repair", "installation", "replacement", "maintenance", "quote", "other", "unknown"],
+        )
+        self.assertEqual(schema["properties"]["confidence"]["minimum"], 0)
+        self.assertEqual(schema["properties"]["confidence"]["maximum"], 1)
+
+    @patch.dict(os.environ, {"GROQ_API_KEY": "synthetic-groq-key"}, clear=True)
+    @patch("leadflow.integrations.openai_classifier._groq_client")
+    def test_groq_malformed_and_invalid_output_fail_pydantic_validation(
+        self, client: object
+    ) -> None:
+        for content in (
+            "not-json",
+            '{"lead_type":"unsupported"}',
+            '{"lead_type":"repair","urgency":"medium","intent":"service_request","summary":"x","requires_human_review":false,"confidence":2}',
+        ):
+            client.return_value.chat.completions.create.return_value.choices = [  # type: ignore[attr-defined]
+                type("Choice", (), {"message": type("Message", (), {"content": content})()})()
+            ]
+            with self.subTest(content=content), self.assertRaises((ValueError, ValidationError)):
+                classify_with_groq("Synthetic request")
+
+    @patch.dict(os.environ, {"GROQ_API_KEY": "synthetic-groq-key"}, clear=True)
+    @patch("leadflow.integrations.openai_classifier._groq_client")
+    def test_groq_missing_content_returns_none(self, client: object) -> None:
+        client.return_value.chat.completions.create.return_value.choices = [  # type: ignore[attr-defined]
+            type("Choice", (), {"message": type("Message", (), {"content": None})()})()
+        ]
+        self.assertIsNone(classify_with_groq("Synthetic request"))
+
+    @patch.dict(os.environ, {"GROQ_API_KEY": ""}, clear=True)
+    @patch("leadflow.integrations.openai_classifier._groq_client")
+    def test_groq_missing_key_never_creates_client(self, client: object) -> None:
+        self.assertIsNone(classify_with_groq("Synthetic request"))
+        client.assert_not_called()  # type: ignore[attr-defined]
+
+    @patch.dict(os.environ, {"GROQ_API_KEY": "synthetic-groq-key"}, clear=True)
+    @patch("leadflow.integrations.openai_classifier._groq_client")
+    def test_groq_timeout_and_api_errors_use_safe_fallback(self, client: object) -> None:
+        for error in (
+            APITimeoutError(request=type("RequestStub", (), {"headers": {}})()),
+            OpenAIError("synthetic provider error"),
+        ):
+            client.return_value.chat.completions.create.side_effect = error  # type: ignore[attr-defined]
+            with patch.dict(os.environ, {"AI_PROVIDER": "groq"}, clear=False):
+                result = classify_message("Synthetic request")
+            self.assertEqual(result.source, "fallback")
+            self.assertTrue(result.requires_human_review)
+
+    @patch.dict(
+        os.environ,
+        {"AI_PROVIDER": "groq", "GROQ_API_KEY": "synthetic-groq-key"},
+        clear=True,
+    )
+    @patch("leadflow.services.classification.classify_with_groq")
+    def test_groq_classification_uses_existing_policy(self, provider: object) -> None:
+        provider.return_value = (classification(urgency="high"), "openai/gpt-oss-20b")  # type: ignore[attr-defined]
+        result = classify_message("Synthetic urgent request")
+        self.assertEqual(result.source, "groq")
+        self.assertTrue(result.requires_human_review)
+
+    @patch.dict(
+        os.environ,
+        {"AI_PROVIDER": "groq", "GROQ_API_KEY": "", "OPENAI_API_KEY": "synthetic-openai-key"},
+        clear=True,
+    )
+    @patch("leadflow.services.classification.classify_with_openai")
+    @patch("leadflow.services.classification.classify_with_groq")
+    def test_groq_key_absence_does_not_fallback_to_openai(
+        self, groq_provider: object, openai_provider: object
+    ) -> None:
+        groq_provider.return_value = None  # type: ignore[attr-defined]
+        result = classify_message("Synthetic request")
+        self.assertEqual(result.source, "fallback")
+        openai_provider.assert_not_called()  # type: ignore[attr-defined]
+
+    @patch.dict(
+        os.environ,
+        {"AI_PROVIDER": "openai", "OPENAI_API_KEY": "synthetic-openai-key"},
+        clear=True,
+    )
+    @patch("leadflow.services.classification.classify_with_groq")
+    @patch("leadflow.services.classification.classify_with_openai")
+    def test_openai_provider_selection_remains_unchanged(
+        self, openai_provider: object, groq_provider: object
+    ) -> None:
+        openai_provider.return_value = (classification(), "gpt-6-luna")  # type: ignore[attr-defined]
+        result = classify_message("Synthetic request")
+        self.assertEqual(result.source, "openai")
+        openai_provider.assert_called_once_with("Synthetic request")  # type: ignore[attr-defined]
+        groq_provider.assert_not_called()  # type: ignore[attr-defined]
+
+    @patch.dict(os.environ, {"AI_PROVIDER": "invalid-provider"}, clear=True)
+    def test_invalid_provider_configuration_fails_safely(self) -> None:
+        result = classify_message("Synthetic request")
+        self.assertEqual(result.source, "fallback")
+        self.assertTrue(result.requires_human_review)
 
 
 if __name__ == "__main__":
