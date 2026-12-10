@@ -1,6 +1,6 @@
 """Request and response models for lead intake."""
 
-from datetime import datetime
+from datetime import date, datetime
 from uuid import UUID
 
 from typing import Literal
@@ -119,3 +119,135 @@ class CrmSyncStatusResponse(CrmSyncResponse):
     last_attempt_at: datetime | None
     created_at: datetime
     updated_at: datetime
+
+
+class DashboardCount(BaseModel):
+    status: str
+    count: int
+
+
+class DashboardOverviewResponse(BaseModel):
+    total_leads: int
+    human_review_leads: int
+    crm_sync: list[DashboardCount]
+    workflow_delivery: list[DashboardCount]
+    lead_types: list[DashboardCount]
+    urgency: list[DashboardCount]
+
+
+class DashboardLeadRow(BaseModel):
+    id: UUID
+    full_name: str
+    email: EmailStr
+    company: str | None
+    created_at: datetime
+    lead_type: str
+    urgency: str
+    requires_human_review: bool
+    crm_status: CrmSyncStatus
+    workflow_status: Literal["pending", "dispatching", "delivered", "not_enqueued"]
+
+
+class DashboardLeadListResponse(BaseModel):
+    items: list[DashboardLeadRow]
+    page: int
+    page_size: int
+    total: int
+
+
+class DashboardClassification(BaseModel):
+    lead_type: str
+    urgency: str
+    intent: str
+    summary: str
+    requires_human_review: bool
+    confidence: float
+    source: str
+    model: str
+    created_at: datetime | None
+
+
+class DashboardCrmState(BaseModel):
+    sync_status: CrmSyncStatus
+    hubspot_contact_id: str | None
+    attempt_count: int
+    last_attempt_at: datetime | None
+    next_retry_at: datetime | None
+    error_code: str | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class DashboardWorkflowState(BaseModel):
+    status: Literal["pending", "dispatching", "delivered", "not_enqueued"]
+    attempts: int
+    last_attempt_at: datetime | None
+    next_attempt_at: datetime | None
+    last_error: str | None
+    delivered_at: datetime | None
+
+
+class DashboardFollowUp(BaseModel):
+    id: UUID
+    workflow_key: str
+    status: Literal["queued", "pending_human_review"]
+    notification_mode: Literal["mock"]
+    notification_label: Literal["normal", "human_review"]
+    created_at: datetime
+
+
+class DashboardLeadDetail(BaseModel):
+    id: UUID
+    full_name: str
+    email: EmailStr
+    company: str | None
+    phone: str | None
+    message: str | None
+    original_submission: dict[str, object]
+    created_at: datetime
+    classification: DashboardClassification
+    crm_sync: DashboardCrmState
+    workflow_delivery: DashboardWorkflowState
+    follow_up_actions: list[DashboardFollowUp]
+
+
+AnalyticsRange = Literal["7d", "30d", "90d", "all"]
+AnalyticsGranularity = Literal["day", "week", "month"]
+
+
+class AnalyticsLeadBucket(BaseModel):
+    bucket_start: date
+    total: int
+    lead_types: dict[str, int]
+    urgency: dict[str, int]
+
+
+class LeadTrendsResponse(BaseModel):
+    range: AnalyticsRange
+    granularity: AnalyticsGranularity
+    timezone: Literal["UTC"]
+    current_start: date | None
+    current_end_exclusive: date | None
+    current_leads: int
+    previous_leads: int
+    lead_count_change: int
+    percentage_change: float | None
+    series: list[AnalyticsLeadBucket]
+
+
+class CrmAnalyticsStatusCount(BaseModel):
+    status: CrmSyncStatus
+    count: int
+
+
+class CrmPerformanceResponse(BaseModel):
+    metric_scope: Literal["current_state"]
+    snapshot_at: datetime
+    status_distribution: list[CrmAnalyticsStatusCount]
+    synced_leads: int
+    attempted_eligible_leads: int
+    success_rate_percent: float | None
+    total_attempts: int
+    average_attempts_per_attempted_lead: float | None
+    maximum_attempts_for_a_lead: int
+    most_recent_attempt_at: datetime | None

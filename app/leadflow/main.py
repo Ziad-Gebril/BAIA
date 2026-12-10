@@ -11,6 +11,8 @@ from fastapi.responses import JSONResponse
 from starlette.requests import Request
 
 from leadflow.api.leads import router as leads_router
+from leadflow.api.dashboard import router as dashboard_router
+from leadflow.api.analytics import router as analytics_router
 from leadflow.api.internal_crm import router as internal_crm_router
 from leadflow.db.connection import DatabaseUnavailableError, check_connection
 from leadflow.db.migrations import apply_migrations
@@ -46,6 +48,8 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
 
 app = FastAPI(title="LeadFlow API", version="0.2.0", lifespan=lifespan)
 app.include_router(leads_router)
+app.include_router(dashboard_router)
+app.include_router(analytics_router)
 app.include_router(internal_crm_router)
 
 

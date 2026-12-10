@@ -1,6 +1,6 @@
-# BAIA LeadFlow foundation
+# BAIA LeadFlow AI
 
-Minimal development foundation for the LeadFlow API and workflow stack. It contains FastAPI, n8n, and PostgreSQL; no lead-processing workflows or business features are implemented yet.
+LeadFlow AI accepts HVAC leads through FastAPI, stores lead and classification data in PostgreSQL, dispatches durable events to n8n, and synchronizes eligible leads with HubSpot. The local React dashboard provides read-only operational visibility into leads, workflow delivery, and CRM sync state.
 
 ## Prerequisites
 
@@ -48,6 +48,14 @@ The API returns `{"status":"ok"}`. Compose also checks PostgreSQL readiness and 
 ```sh
 docker compose logs -f api n8n db
 ```
+
+## Local dashboard
+
+Start the complete stack with `docker compose up -d --build` or `make up`, then open `http://127.0.0.1:5173`. The React/Vite dashboard reads data only through the FastAPI `/dashboard/*` endpoints and is bound to localhost by default. It refreshes the current view every 15 seconds and supports light and dark themes. Its routes are read-only; CRM sync and workflow actions remain controlled by the existing API and n8n flows.
+
+The dashboard summarizes CRM and workflow attempt counts and timestamps stored by the current schema. The schema does not retain a chronological record of each attempt, and the workflow outbox does not record a last-attempt timestamp, so the dashboard labels those fields as unavailable instead of inferring them.
+
+The Analytics page offers 7-day, 30-day, 90-day, and all-time lead trends with period comparisons. Lead categories and urgency are grouped by lead creation date using the classifications currently stored for each lead. CRM status and success-rate figures are current-state snapshots; no CRM status history is stored or inferred.
 
 ## Lead intake
 
@@ -103,9 +111,10 @@ This stops and removes the containers while preserving the named PostgreSQL and 
 
 ## Project layout
 
-- `app/leadflow/`: FastAPI application and future API, service, integration, and database modules.
+- `app/leadflow/`: FastAPI application, API routes, services, integrations, and database modules.
 - `docker/postgres/init/`: one-time initialization for the separate n8n database role and database.
-- `workflows/n8n/`: location for future exported n8n workflows; no business workflows are included yet.
+- `workflows/n8n/`: importable Workflow 001 and Workflow 002 exports.
+- `frontend/`: React/Vite local operations dashboard.
 - `migrations/`: versioned PostgreSQL schema migrations, applied by the API at startup (including migration 010, which allows `groq` as a classification source).
 - `docs/`: project documentation.
 - `pyproject.toml`: Python package metadata and FastAPI/Uvicorn dependencies.

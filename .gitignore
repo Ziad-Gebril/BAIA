@@ -22,3 +22,6 @@ data/
 *.sqlite3
 *.db
 .n8n/
+frontend/node_modules/
+frontend/dist/
+frontend/*.tsbuildinfo
