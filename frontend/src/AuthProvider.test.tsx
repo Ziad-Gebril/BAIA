@@ -52,6 +52,41 @@ describe('dashboard session UI', () => {
     expect(screen.getByLabelText('Password')).toBeTruthy()
   })
 
+  it('separates CRM retries and terminal failures from workflow delivery states', async () => {
+    vi.mocked(api.overview).mockResolvedValue({
+      total_leads: 20, human_review_leads: 2,
+      crm_sync: [
+        { status: 'synced', count: 8 }, { status: 'retrying', count: 2 },
+        { status: 'auth_error', count: 1 }, { status: 'failed_permanent', count: 1 },
+        { status: 'retry_exhausted', count: 1 },
+      ],
+      workflow_delivery: [
+        { status: 'pending', count: 3 }, { status: 'retrying', count: 4 },
+        { status: 'dispatching', count: 1 }, { status: 'lease_expired', count: 2 },
+        { status: 'delivered', count: 7 }, { status: 'not_enqueued', count: 3 },
+      ],
+      lead_types: [], urgency: [],
+    })
+    render(appTree())
+    await screen.findByRole('heading', { name: 'Overview' })
+    expect(await screen.findByText('2 retrying · 3 terminal failures')).toBeTruthy()
+    expect(screen.getByText('3 queued · 4 retrying · 1 active · 2 expired leases')).toBeTruthy()
+    expect(screen.getByText('lease expired')).toBeTruthy()
+  })
+
+  it('sends the selected virtual workflow status as the leads filter', async () => {
+    const userInput = userEvent.setup()
+    render(appTree())
+    await screen.findByRole('heading', { name: 'Overview' })
+    await userInput.click(screen.getByRole('button', { name: /^Leads/ }))
+    const workflowFilter = await screen.findByLabelText('Filter by workflow status')
+    await userInput.selectOptions(workflowFilter, 'lease_expired')
+    await waitFor(() => {
+      const calls = vi.mocked(api.leads).mock.calls
+      expect(calls.some(([params]) => params.get('workflow_status') === 'lease_expired')).toBe(true)
+    })
+  })
+
   it('logs in through the API client and opens the existing dashboard', async () => {
     const userInput = userEvent.setup()
     vi.mocked(api.session).mockRejectedValueOnce(new ApiError('Authentication is required.', 401))

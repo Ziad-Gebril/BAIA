@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import type { ReactNode } from 'react'
 import { api } from './api'
-import type { Count, LeadDetail, LeadPage, LeadRow, Overview } from './types'
+import type { Count, LeadDetail, LeadPage, LeadRow, Overview, WorkflowStatus } from './types'
 import { usePolling } from './usePolling'
 import AnalyticsPage from './AnalyticsPage'
 import { useAuth } from './AuthProvider'
@@ -9,6 +9,14 @@ import { ChangePasswordPage, LoginPage, UserManagementPage } from './AuthScreens
 
 type Section = 'overview' | 'leads' | 'analytics' | 'users'
 type Theme = 'light' | 'dark'
+const workflowStatuses: { value: WorkflowStatus; label: string }[] = [
+  { value: 'pending', label: 'Queued' },
+  { value: 'retrying', label: 'Retrying after failure' },
+  { value: 'dispatching', label: 'Active lease' },
+  { value: 'lease_expired', label: 'Expired lease' },
+  { value: 'delivered', label: 'Delivered' },
+  { value: 'not_enqueued', label: 'Not enqueued' },
+]
 
 function Icon({ name, size = 19 }: { name: string; size?: number }) {
   const paths: Record<string, ReactNode> = {
@@ -78,16 +86,22 @@ function OverviewPage({ onOpenLead }: { onOpenLead: (id: string) => void }) {
   if (!data && overview.error) return <Notice loading={false} error={overview.error} />
   const synced = data?.crm_sync.find((item) => item.status === 'synced')?.count ?? 0
   const pending = data?.workflow_delivery.find((item) => item.status === 'pending')?.count ?? 0
+  const workflowRetrying = data?.workflow_delivery.find((item) => item.status === 'retrying')?.count ?? 0
+  const workflowDispatching = data?.workflow_delivery.find((item) => item.status === 'dispatching')?.count ?? 0
+  const expiredLeases = data?.workflow_delivery.find((item) => item.status === 'lease_expired')?.count ?? 0
   const delivered = data?.workflow_delivery.find((item) => item.status === 'delivered')?.count ?? 0
-  const crmAttention = data?.crm_sync.filter((item) => ['retrying', 'auth_error', 'failed_permanent', 'retry_exhausted'].includes(item.status)).reduce((sum, item) => sum + item.count, 0) ?? 0
+  const crmRetrying = data?.crm_sync.find((item) => item.status === 'retrying')?.count ?? 0
+  const crmTerminalFailures = data?.crm_sync
+    .filter((item) => ['auth_error', 'failed_permanent', 'retry_exhausted'].includes(item.status))
+    .reduce((sum, item) => sum + item.count, 0) ?? 0
   return <>
     <div className="page-heading"><div><span className="eyebrow">OPERATIONS SNAPSHOT</span><h1>Overview</h1><p>A live view of lead intake and the systems behind it.</p></div><div className="heading-meta"><Updated value={overview.updatedAt}/></div></div>
     <Notice loading={false} error={overview.error || recent.error} />
     <div className="metric-grid">
       <article className="metric-card"><div className="metric-top"><span className="metric-icon blue"><Icon name="users"/></span><span className="metric-label">Total leads</span></div><strong className="metric-value">{data?.total_leads.toLocaleString() ?? '—'}</strong><span className="metric-foot">Captured across all intake channels</span></article>
       <article className="metric-card"><div className="metric-top"><span className="metric-icon amber"><Icon name="clock"/></span><span className="metric-label">Human review</span></div><strong className="metric-value">{data?.human_review_leads.toLocaleString() ?? '—'}</strong><span className="metric-foot">Held for a closer look</span></article>
-      <article className="metric-card"><div className="metric-top"><span className="metric-icon violet"><Icon name="cloud"/></span><span className="metric-label">CRM synced</span></div><strong className="metric-value">{synced.toLocaleString()}</strong><span className="metric-foot">{crmAttention} need sync attention</span></article>
-      <article className="metric-card"><div className="metric-top"><span className="metric-icon green"><Icon name="check"/></span><span className="metric-label">Workflow delivered</span></div><strong className="metric-value">{delivered.toLocaleString()}</strong><span className="metric-foot">{pending} currently pending</span></article>
+      <article className="metric-card"><div className="metric-top"><span className="metric-icon violet"><Icon name="cloud"/></span><span className="metric-label">CRM synced</span></div><strong className="metric-value">{synced.toLocaleString()}</strong><span className="metric-foot">{crmRetrying} retrying · {crmTerminalFailures} terminal failures</span></article>
+      <article className="metric-card"><div className="metric-top"><span className="metric-icon green"><Icon name="check"/></span><span className="metric-label">Workflow delivered</span></div><strong className="metric-value">{delivered.toLocaleString()}</strong><span className="metric-foot metric-foot-wrap">{pending} queued · {workflowRetrying} retrying · {workflowDispatching} active · {expiredLeases} expired leases</span></article>
     </div>
     <div className="chart-grid">
       <Breakdown title="CRM synchronization" rows={data?.crm_sync ?? []} palette="blue" />
@@ -133,7 +147,7 @@ function LeadsPage({ onOpenLead }: { onOpenLead: (id: string) => void }) {
           <select aria-label="Filter by urgency" value={filters.urgency} onChange={(event) => setFilter('urgency', event.target.value)}><option value="">All urgency</option>{['low','medium','high','unknown'].map((item) => <option key={item} value={item}>{item}</option>)}</select>
           <select aria-label="Filter by human review" value={filters.review} onChange={(event) => setFilter('review', event.target.value)}><option value="">All review states</option><option value="true">Needs review</option><option value="false">No review needed</option></select>
           <select aria-label="Filter by CRM status" value={filters.crm} onChange={(event) => setFilter('crm', event.target.value)}><option value="">All CRM statuses</option>{['eligible','held_for_review','synced','retrying','auth_error','failed_permanent','retry_exhausted'].map((item) => <option key={item} value={item}>{item.replaceAll('_', ' ')}</option>)}</select>
-          <select aria-label="Filter by workflow status" value={filters.workflow} onChange={(event) => setFilter('workflow', event.target.value)}><option value="">All workflow statuses</option>{['pending','dispatching','delivered','not_enqueued'].map((item) => <option key={item} value={item}>{item.replaceAll('_', ' ')}</option>)}</select>
+          <select aria-label="Filter by workflow status" value={filters.workflow} onChange={(event) => setFilter('workflow', event.target.value)}><option value="">All workflow statuses</option>{workflowStatuses.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}</select>
         </div>
       </div>
       {result.data && result.data.items.length > 0 ? <LeadTable rows={result.data.items} onOpenLead={onOpenLead} /> : <Notice loading={result.loading && !result.data} error="" empty={result.data?.items.length === 0}/>}
@@ -169,7 +183,7 @@ function DetailPage({ id, onBack }: { id: string; onBack: () => void }) {
       <section className="panel detail-card classification-card"><CardTitle eyebrow="AI CLASSIFICATION" title="Lead assessment"/><div className="classification-tags"><Status value={lead.classification.lead_type}/><Status value={`${lead.classification.urgency} urgency`} tone={lead.classification.urgency}/></div><p className="summary-text">“{lead.classification.summary || 'No summary provided.'}”</p><div className="confidence"><div><span>Confidence</span><strong>{Math.round(lead.classification.confidence * 100)}%</strong></div><div className="bar-track"><span className="bar-fill bar-blue-0" style={{ width: `${Math.round(lead.classification.confidence * 100)}%` }}/></div></div><div className="detail-meta"><Info label="Intent" value={lead.classification.intent}/><Info label="Provider" value={lead.classification.source}/><Info label="Model" value={lead.classification.model}/></div></section>
       <section className="panel detail-card"><CardTitle eyebrow="ORIGINAL SUBMISSION" title="What was submitted"/><div className="submission-message">{lead.message ? <><span className="field-label">Customer message</span><p>{lead.message}</p></> : <p className="muted">No customer message was included.</p>}</div><div className="original-fields">{original.map(([key, value]) => <Info key={key} label={key.replaceAll('_', ' ')} value={value == null ? null : typeof value === 'string' ? value : JSON.stringify(value)}/>)}</div></section>
       <section className="panel detail-card"><CardTitle eyebrow="HUBSPOT" title="CRM synchronization"/><div className="status-line"><Status value={lead.crm_sync.sync_status}/><span className="muted small">Updated {formatDate(lead.crm_sync.updated_at, true)}</span></div><div className="detail-meta"><Info label="HubSpot contact ID" value={lead.crm_sync.hubspot_contact_id}/><Info label="Attempts" value={String(lead.crm_sync.attempt_count)}/><Info label="Last attempt" value={formatDate(lead.crm_sync.last_attempt_at, true)}/><Info label="Next retry" value={formatDate(lead.crm_sync.next_retry_at, true)}/><Info label="Last safe error" value={lead.crm_sync.error_code}/></div><p className="history-note">Attempt count and latest timestamps are shown. Individual attempt records are not stored.</p></section>
-      <section className="panel detail-card"><CardTitle eyebrow="N8N WORKFLOW" title="Workflow delivery"/><div className="status-line"><Status value={lead.workflow_delivery.status}/><span className="muted small">{lead.workflow_delivery.attempts} attempt{lead.workflow_delivery.attempts === 1 ? '' : 's'}</span></div><div className="detail-meta"><Info label="Last attempt" value={formatDate(lead.workflow_delivery.last_attempt_at, true)}/><Info label="Next retry" value={formatDate(lead.workflow_delivery.next_attempt_at, true)}/><Info label="Delivered" value={formatDate(lead.workflow_delivery.delivered_at, true)}/><Info label="Last safe error" value={lead.workflow_delivery.last_error}/></div><p className="history-note">The database does not retain a separate workflow attempt timestamp or timeline.</p></section>
+      <section className="panel detail-card"><CardTitle eyebrow="N8N WORKFLOW" title="Workflow delivery"/><div className="status-line"><Status value={lead.workflow_delivery.status}/><span className="muted small">{lead.workflow_delivery.attempts} attempt{lead.workflow_delivery.attempts === 1 ? '' : 's'}</span></div><div className="detail-meta"><Info label="Last attempt" value={formatDate(lead.workflow_delivery.last_attempt_at, true)}/><Info label="Next retry" value={formatDate(lead.workflow_delivery.next_attempt_at, true)}/><Info label="Lease expires" value={formatDate(lead.workflow_delivery.lease_expires_at, true)}/><Info label="Delivered" value={formatDate(lead.workflow_delivery.delivered_at, true)}/><Info label="Last safe error" value={lead.workflow_delivery.last_error}/></div><p className="history-note">The database does not retain a separate workflow attempt timestamp or timeline. Failed attempts remain queued for retry.</p></section>
       <section className="panel detail-card"><CardTitle eyebrow="FOLLOW-UP" title="Recorded actions" detail={`${lead.follow_up_actions.length} action${lead.follow_up_actions.length === 1 ? '' : 's'}`}/>{lead.follow_up_actions.length ? <div className="followup-list">{lead.follow_up_actions.map((action) => <div className="followup-item" key={action.id}><span className="follow-icon"><Icon name="check" size={16}/></span><div><strong>{action.workflow_key.replaceAll('_', ' ')}</strong><small>{action.notification_label.replaceAll('_', ' ')} · {action.notification_mode}</small></div><time>{formatDate(action.created_at, true)}</time></div>)}</div> : <div className="empty-followup"><span className="follow-icon"><Icon name="clock" size={16}/></span><span>No follow-up action has been recorded yet.</span></div>}</section>
     </div>
   </>

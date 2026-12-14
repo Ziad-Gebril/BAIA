@@ -6,6 +6,7 @@
         "httpMethod": "POST",
         "path": "leadflow-crm-sync",
         "responseMode": "onReceived",
+        "authentication": "headerAuth",
         "options": {}
       },
       "id": "53c564cb-f15e-4604-bbea-71f152da10bb",

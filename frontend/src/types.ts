@@ -8,6 +8,13 @@ export type Overview = {
   lead_types: Count[]
   urgency: Count[]
 }
+export type WorkflowStatus =
+  | 'pending'
+  | 'retrying'
+  | 'dispatching'
+  | 'lease_expired'
+  | 'delivered'
+  | 'not_enqueued'
 
 export type AnalyticsRange = '7d' | '30d' | '90d' | 'all'
 export type AuthUser = {
@@ -64,7 +71,7 @@ export type LeadRow = {
   urgency: string
   requires_human_review: boolean
   crm_status: string
-  workflow_status: string
+  workflow_status: WorkflowStatus
 }
 
 export type LeadPage = { items: LeadRow[]; page: number; page_size: number; total: number }
@@ -100,11 +107,12 @@ export type LeadDetail = {
     updated_at: string
   }
   workflow_delivery: {
-    status: string
+    status: WorkflowStatus
     attempts: number
     last_attempt_at: string | null
     next_attempt_at: string | null
     last_error: string | null
+    lease_expires_at: string | null
     delivered_at: string | null
   }
   follow_up_actions: {

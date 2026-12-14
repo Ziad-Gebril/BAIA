@@ -142,6 +142,7 @@ h1 { margin: 9px 0 6px; font: 800 27px/1.2 Manrope, sans-serif; color: var(--tex
 .metric-label { color: var(--muted); font-size: 11px; font-weight: 600; }
 .metric-value { display: block; margin: 12px 0 5px; color: var(--text-strong); font: 800 27px Manrope, sans-serif; letter-spacing: -.8px; }
 .metric-foot { color: var(--subtle); font-size: 10px; }
+.metric-foot-wrap { display: block; line-height: 1.45; }
 .chart-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-bottom: 18px; }
 .breakdown { min-height: 220px; padding: 17px 19px 18px; }
 .card-title { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 17px; }
@@ -180,10 +181,10 @@ tbody tr:hover, tbody tr:focus { background: var(--surface-soft); }
 .status { display: inline-flex; align-items: center; gap: 6px; max-width: 180px; padding: 5px 7px; border-radius: 99px; background: var(--surface-hover); color: var(--muted); font-size: 9px; line-height: 1; font-weight: 600; text-transform: capitalize; white-space: nowrap; }
 .status i { width: 5px; height: 5px; flex: 0 0 auto; border-radius: 50%; background: currentColor; }
 .status-synced, .status-delivered, .status-success, .status-clear { color: var(--green); background: var(--green-soft); }
-.status-pending, .status-dispatching, .status-eligible { color: var(--amber); background: var(--amber-soft); }
+.status-pending, .status-retrying, .status-dispatching, .status-eligible { color: var(--amber); background: var(--amber-soft); }
 .status-not-enqueued { color: var(--muted); background: var(--surface-hover); }
-.status-review, .status-held-for-review, .status-retrying, .status-medium, .status-low { color: var(--amber); background: var(--amber-soft); }
-.status-auth-error, .status-failed-permanent, .status-retry-exhausted, .status-high { color: var(--red); background: var(--red-soft); }
+.status-review, .status-held-for-review, .status-medium, .status-low { color: var(--amber); background: var(--amber-soft); }
+.status-auth-error, .status-failed-permanent, .status-retry-exhausted, .status-lease-expired, .status-high { color: var(--red); background: var(--red-soft); }
 .status-repair, .status-installation, .status-replacement, .status-maintenance, .status-quote, .status-other, .status-unknown, .status-service-request, .status-information-request, .status-complaint, .status-product-inquiry { color: var(--blue); background: var(--blue-soft); }
 .row-open { display: grid; place-items: center; padding: 4px; border: 0; color: var(--subtle); background: transparent; }
 .compact-hint { border-top: 1px solid var(--border); color: var(--subtle); text-align: center; font-size: 9px; padding: 10px; }

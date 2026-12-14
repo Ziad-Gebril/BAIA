@@ -159,7 +159,9 @@ class DashboardLeadRow(BaseModel):
     urgency: str
     requires_human_review: bool
     crm_status: CrmSyncStatus
-    workflow_status: Literal["pending", "dispatching", "delivered", "not_enqueued"]
+    workflow_status: Literal[
+        "pending", "retrying", "dispatching", "lease_expired", "delivered", "not_enqueued"
+    ]
 
 
 class DashboardLeadListResponse(BaseModel):
@@ -193,11 +195,14 @@ class DashboardCrmState(BaseModel):
 
 
 class DashboardWorkflowState(BaseModel):
-    status: Literal["pending", "dispatching", "delivered", "not_enqueued"]
+    status: Literal[
+        "pending", "retrying", "dispatching", "lease_expired", "delivered", "not_enqueued"
+    ]
     attempts: int
     last_attempt_at: datetime | None
     next_attempt_at: datetime | None
     last_error: str | None
+    lease_expires_at: datetime | None
     delivered_at: datetime | None
 
 

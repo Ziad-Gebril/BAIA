@@ -39,7 +39,10 @@ def dashboard_leads(
     urgency: str | None = Query(default=None, pattern="^(low|medium|high|unknown)$"),
     requires_human_review: bool | None = None,
     crm_status: str | None = Query(default=None, pattern="^(eligible|held_for_review|synced|retrying|auth_error|failed_permanent|retry_exhausted)$"),
-    workflow_status: str | None = Query(default=None, pattern="^(pending|dispatching|delivered|not_enqueued)$"),
+    workflow_status: str | None = Query(
+        default=None,
+        pattern="^(pending|retrying|dispatching|lease_expired|delivered|not_enqueued)$",
+    ),
     page: int = Query(default=1, ge=1, le=1_000_000),
     page_size: int = Query(default=25, ge=1, le=100),
 ) -> DashboardLeadListResponse:

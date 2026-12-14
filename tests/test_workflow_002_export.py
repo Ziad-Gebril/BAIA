@@ -25,16 +25,41 @@ class Workflow002ExportTests(unittest.TestCase):
         self.w1_nodes = nodes_by_name(self.w1)
         self.w2_nodes = nodes_by_name(self.w2)
 
-    def test_exports_are_inactive_and_w2_has_no_secret_or_credential_binding(self) -> None:
+    def test_exports_are_inactive_and_have_no_secret_or_credential_binding(self) -> None:
         self.assertFalse(self.w1["active"])
         self.assertFalse(self.w2["active"])
-        serialized = json.dumps(self.w2)
-        self.assertNotIn("LEADFLOW_INTERNAL_API_KEY", serialized)
-        self.assertNotIn("HUBSPOT_SERVICE_KEY", serialized)
+        serialized = json.dumps((self.w1, self.w2))
+        for secret_marker in (
+            "LEADFLOW_INTERNAL_API_KEY",
+            "LEADFLOW_WORKFLOW_API_KEY",
+            "HUBSPOT_SERVICE_KEY",
+            "synthetic-workflow-key-that-must-not-be-logged",
+        ):
+            self.assertNotIn(secret_marker, serialized)
+        for workflow in (self.w1, self.w2):
+            for node in workflow["nodes"]:
+                self.assertNotIn("credentials", node)
         self.assertNotIn("X-LeadFlow-Internal-Key", serialized)
         call = self.w2_nodes["Call FastAPI CRM Sync"]
         self.assertEqual(call["parameters"]["genericAuthType"], "httpHeaderAuth")
-        self.assertNotIn("credentials", call)
+
+    def test_both_webhooks_require_header_auth_without_changing_paths(self) -> None:
+        w1_webhook = self.w1_nodes["New Lead Webhook"]
+        self.assertEqual(w1_webhook["parameters"]["path"], "leadflow-new-lead")
+        self.assertEqual(w1_webhook["parameters"]["authentication"], "headerAuth")
+
+        w2_webhook = self.w2_nodes["CRM Sync Webhook"]
+        self.assertEqual(w2_webhook["parameters"]["path"], "leadflow-crm-sync")
+        self.assertEqual(w2_webhook["parameters"]["authentication"], "headerAuth")
+
+    def test_w1_internal_w2_request_uses_generic_header_auth(self) -> None:
+        request = self.w1_nodes["Queue Workflow 002 CRM Sync"]
+        self.assertEqual(request["parameters"]["authentication"], "genericCredentialType")
+        self.assertEqual(request["parameters"]["genericAuthType"], "httpHeaderAuth")
+        self.assertEqual(
+            request["parameters"]["url"],
+            "http://n8n:5678/webhook/leadflow-crm-sync",
+        )
 
     def test_all_export_connections_reference_existing_nodes(self) -> None:
         for workflow in (self.w1, self.w2):
@@ -113,6 +138,7 @@ class Workflow002ExportTests(unittest.TestCase):
     def test_w2_calls_internal_endpoint_with_uuid_only_and_retries_boundedly(self) -> None:
         webhook = self.w2_nodes["CRM Sync Webhook"]
         self.assertEqual(webhook["parameters"]["path"], "leadflow-crm-sync")
+        self.assertEqual(webhook["parameters"]["authentication"], "headerAuth")
         self.assertEqual(webhook["parameters"]["responseMode"], "onReceived")
         call = self.w2_nodes["Call FastAPI CRM Sync"]
         self.assertIn("/internal/leads/", call["parameters"]["url"])

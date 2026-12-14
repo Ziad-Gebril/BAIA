@@ -11,6 +11,25 @@ from leadflow.db.connection import (
     is_database_unavailable,
 )
 
+WORKFLOW_STATUS_SQL = """CASE
+    WHEN w.id IS NULL THEN 'not_enqueued'
+    WHEN w.status = 'pending' AND w.last_error IS NULL THEN 'pending'
+    WHEN w.status = 'pending' THEN 'retrying'
+    WHEN w.status = 'dispatching' AND w.locked_until > now() THEN 'dispatching'
+    WHEN w.status = 'dispatching' THEN 'lease_expired'
+    ELSE w.status
+END"""
+
+WORKFLOW_STATUS_FILTERS = {
+    "pending": "w.status = 'pending' AND w.last_error IS NULL",
+    "retrying": "w.status = 'pending' AND w.last_error IS NOT NULL",
+    "dispatching": "w.status = 'dispatching' AND w.locked_until > now()",
+    # NULL leases are also stale: only a future lock qualifies as active.
+    "lease_expired": "w.status = 'dispatching' AND (w.locked_until <= now() OR w.locked_until IS NULL)",
+    "delivered": "w.status = 'delivered'",
+    "not_enqueued": "w.id IS NULL",
+}
+
 
 def _run_query(operation):
     try:
@@ -49,12 +68,12 @@ def get_overview() -> dict[str, Any]:
                 ),
                 "workflow_delivery": _counts(
                     connection,
-                    """SELECT status, count(*) FROM (
-                           SELECT COALESCE(w.status, 'not_enqueued') AS status
+                    f"""SELECT workflow_status, count(*) FROM (
+                           SELECT {WORKFLOW_STATUS_SQL} AS workflow_status
                            FROM leads l LEFT JOIN workflow_event_outbox w
                              ON w.lead_id = l.id AND w.event_type = 'lead.created'
-                       ) workflow_states GROUP BY status""",
-                    ("pending", "dispatching", "delivered", "not_enqueued"),
+                       ) workflow_states GROUP BY workflow_status""",
+                    ("pending", "retrying", "dispatching", "lease_expired", "delivered", "not_enqueued"),
                 ),
                 "lead_types": _counts(
                     connection,
@@ -93,13 +112,15 @@ def list_leads(
         ("(c.urgency = %s OR c.urgency IS NULL)" if urgency == "unknown" else "c.urgency = %s", urgency),
         ("COALESCE(c.requires_human_review, TRUE) = %s", requires_human_review),
         ("COALESCE(s.sync_status, 'held_for_review') = %s", crm_status),
-        ("w.status IS NULL" if workflow_status == "not_enqueued" else "w.status = %s", workflow_status),
     )
     for expression, value in filter_expressions:
         if value is not None:
             predicates.append(expression)
-            if expression != "w.status IS NULL":
-                params.append(value)
+            params.append(value)
+    if workflow_status is not None:
+        predicates.append(WORKFLOW_STATUS_FILTERS.get(workflow_status, "w.status = %s"))
+        if workflow_status not in WORKFLOW_STATUS_FILTERS:
+            params.append(workflow_status)
     where = f"WHERE {' AND '.join(predicates)}" if predicates else ""
 
     def query():
@@ -117,7 +138,7 @@ def list_leads(
                 f"""SELECT l.id, l.full_name, l.email, l.company, l.created_at,
                            COALESCE(c.lead_type, 'unknown'), COALESCE(c.urgency, 'unknown'),
                            COALESCE(c.requires_human_review, TRUE),
-                           COALESCE(s.sync_status, 'held_for_review'), COALESCE(w.status, 'not_enqueued')
+                           COALESCE(s.sync_status, 'held_for_review'), {WORKFLOW_STATUS_SQL}
                     FROM leads l
                     LEFT JOIN lead_classifications c ON c.lead_id = l.id
                     LEFT JOIN lead_crm_sync_state s ON s.lead_id = l.id
@@ -146,7 +167,7 @@ def get_lead_detail(lead_id: UUID) -> dict[str, Any] | None:
     def query():
         with connect() as connection:
             row = connection.execute(
-                """SELECT l.id, l.full_name, l.email, l.company, l.phone, l.message,
+                f"""SELECT l.id, l.full_name, l.email, l.company, l.phone, l.message,
                           l.original_submission, l.created_at,
                           COALESCE(c.lead_type, 'unknown'), COALESCE(c.urgency, 'unknown'),
                           COALESCE(c.intent, 'unknown'), COALESCE(c.summary, ''),
@@ -157,8 +178,8 @@ def get_lead_detail(lead_id: UUID) -> dict[str, Any] | None:
                           COALESCE(s.attempt_count, 0),
                           s.last_attempt_at, s.next_retry_at, s.error_code,
                           COALESCE(s.created_at, l.created_at), COALESCE(s.updated_at, l.created_at),
-                          COALESCE(w.status, 'not_enqueued'), COALESCE(w.attempts, 0), w.next_attempt_at, w.last_error,
-                          w.delivered_at
+                          {WORKFLOW_STATUS_SQL}, COALESCE(w.attempts, 0), w.next_attempt_at, w.last_error,
+                          w.locked_until, w.delivered_at
                    FROM leads l
                    LEFT JOIN lead_classifications c ON c.lead_id = l.id
                    LEFT JOIN lead_crm_sync_state s ON s.lead_id = l.id
@@ -177,7 +198,7 @@ def get_lead_detail(lead_id: UUID) -> dict[str, Any] | None:
                 "crm_attempt_count", "crm_last_attempt_at", "crm_next_retry_at",
                 "crm_error_code", "crm_created_at", "crm_updated_at",
                 "workflow_status", "workflow_attempts", "workflow_next_attempt_at",
-                "workflow_last_error", "workflow_delivered_at",
+                "workflow_last_error", "workflow_lease_expires_at", "workflow_delivered_at",
             )
             lead = dict(zip(keys, row, strict=True))
             followups = connection.execute(
@@ -214,9 +235,10 @@ def get_lead_detail(lead_id: UUID) -> dict[str, Any] | None:
                 "last_attempt_at": None,
                 "next_attempt_at": None,
                 "last_error": lead.pop("workflow_last_error"),
+                "lease_expires_at": lead.pop("workflow_lease_expires_at"),
                 "delivered_at": lead.pop("workflow_delivered_at"),
             }
-            if lead["workflow_delivery"]["status"] == "pending":
+            if lead["workflow_delivery"]["status"] in {"pending", "retrying"}:
                 lead["workflow_delivery"]["next_attempt_at"] = lead.pop("workflow_next_attempt_at")
             else:
                 lead.pop("workflow_next_attempt_at")

@@ -177,8 +177,8 @@ Do not run broad DELETE/TRUNCATE, `docker compose down -v`, or database resets a
 
 Export: `workflows/n8n/workflow_001_new_lead_processing.json`.
 
-- Trigger: POST webhook path `leadflow-new-lead`, response is handled by response nodes.
-- Validates event structure, fetches full lead details from FastAPI by UUID, validates required returned classification/fields, and routes based on the stored `requires_human_review`.
+- Trigger: POST webhook path `leadflow-new-lead`, protected by n8n Header Auth; response is handled by response nodes.
+- Validates event structure, fetches narrow lead-routing data from FastAPI by UUID, validates returned classification fields, and routes based on the stored `requires_human_review`.
 - Both paths run mock-only notification nodes and call the FastAPI follow-up endpoint. The API enforces route consistency and unique workflow key.
 - A normal `queued` follow-up proceeds to Workflow 002's webhook. Human-review follow-up does not. Workflow 001 preserves the normal response payload; failure paths return retryable status or explicitly fail execution so outbox delivery can retry.
 - The outbox is the durable source for webhook delivery/retry, not n8n's in-memory execution alone.
@@ -187,14 +187,20 @@ Export: `workflows/n8n/workflow_001_new_lead_processing.json`.
 
 Export: `workflows/n8n/workflow_002_hubspot_crm_synchronization.json`.
 
-- Trigger: POST webhook path `leadflow-crm-sync`, responding immediately.
+- Trigger: POST webhook path `leadflow-crm-sync`, protected by n8n Header Auth and responding immediately.
 - Validates that the event contains a UUID; does not accept/retain lead contact details as its source of truth.
 - Calls the authenticated FastAPI POST CRM-sync route using `X-LeadFlow-Internal-Key` through an n8n HTTP Header Auth credential reference. No key is in the JSON export. The API does all eligibility, HubSpot calls, retries, and persistence.
 - Normalizes safe result states: synced, held, retrying, auth/permanent failure, retry exhaustion. Retry waits for persisted API retry time, loops to the API, and is bounded by the API's eight attempt count. HTTP request node retries are bounded. Failures are made visible in n8n executions.
 
-The export test verifies no credential object/secret in Workflow 002 JSON, workflow connections point to defined nodes, the W1→W2 call occurs after normal queued follow-up, and the paths/status loops are wired. An export with `active: false` does not guarantee a live n8n workflow is inactive; inspect a target instance read-only before changing it. Never update/replace a live workflow without backup, reviewed diff, approval, and a plan to preserve its webhook path and activation state.
+The export tests verify no credential object/secret in either workflow JSON, workflow connections point to defined nodes, the W1→W2 call occurs after normal queued follow-up, the webhooks require Header Auth with unchanged paths, and the paths/status loops are wired. An export with `active: false` does not guarantee a live n8n workflow is inactive; inspect a target instance read-only before changing it. Never update/replace a live workflow without backup, reviewed diff, approval, and a plan to preserve its webhook path and activation state.
 
-Manual setup on a new n8n instance: import the JSON exports; create an encrypted HTTP Header Auth credential with header name `X-LeadFlow-Internal-Key` and the local internal key; assign it only to Workflow 002's FastAPI request node; save and test configuration with synthetic data in a controlled environment before activation. Keep the key out of workflow parameters, Code nodes, exports, and execution payloads. Activate Workflow 002 before the revised Workflow 001 that calls it. The Compose configuration does not pass the internal key to n8n.
+### Webhook authentication status and live rollout
+
+The API outbox dispatcher in `app/leadflow/services/workflow_dispatch.py` obtains `load_auth_settings().workflow_api_key` and sends it in the `X-LeadFlow-Workflow-Key` header to Workflow 001. The Workflow 001 and Workflow 002 webhook nodes require Header Auth. Workflow 001's `Queue Workflow 002 CRM Sync` HTTP Request node also uses generic HTTP Header Auth. Both webhook paths remain unchanged. The same dedicated workflow-key Header Auth credential can be assigned to both webhook triggers and the W1→W2 request. Workflow exports intentionally omit credential values and bindings; select the credential in n8n's encrypted credential store.
+
+These are repository changes only. Live n8n workflows and credentials have not been changed, activated, or executed. Before rollout, back up the current live workflows and record activation state and credential assignments. Create or reuse an HTTP Header Auth credential with header name `X-LeadFlow-Workflow-Key`, enter the existing workflow key directly in the n8n credential UI, then assign it to both webhook triggers and Workflow 001's `Queue Workflow 002 CRM Sync` node. Keep credential values out of node parameters and exports. Deploy the API dispatcher change before requiring Header Auth on Workflow 001; configure Workflow 001's outbound credential before enabling Header Auth on Workflow 002. Edit existing workflows in place and preserve paths, behavior, and activation state. Verify with an isolated/synthetic check before any approved live execution.
+
+Manual setup on a new n8n instance: import the JSON exports; create an encrypted HTTP Header Auth credential with header name `X-LeadFlow-Workflow-Key` and assign it to Workflow 001's webhook, its FastAPI routing/follow-up requests, its Workflow 002 request, and Workflow 002's webhook. Create a separate credential with header name `X-LeadFlow-Internal-Key` and assign it only to Workflow 002's FastAPI request node. Keep both key values out of workflow parameters, Code nodes, exports, and execution payloads. Save and validate configuration with synthetic data in a controlled environment before activation. Activate Workflow 002 before Workflow 001 calls it. Compose does not pass either key as an n8n environment variable.
 
 ## 10. Environment variables
 
@@ -215,7 +221,7 @@ The `.env.example` file contains placeholders, not values. Compose injects envir
 | `GROQ_MODEL` | Groq model, FastAPI; defaults `openai/gpt-oss-20b`. Must be in the adapter's strict JSON Schema supported list. |
 | `HUBSPOT_SERVICE_KEY` | HubSpot Bearer credential, passed only to FastAPI. |
 | `LEADFLOW_INTERNAL_API_KEY` | Separate key FastAPI checks for internal CRM routes. Configure the matching value in n8n's encrypted credential store manually; Compose does not pass it to n8n. |
-| `LEADFLOW_WORKFLOW_API_KEY` | Separate credential for Workflow 001's narrow lead-routing/follow-up API access. FastAPI only; matching value must be stored as an encrypted n8n credential. |
+| `LEADFLOW_WORKFLOW_API_KEY` | Dedicated workflow credential read by FastAPI and sent to Workflow 001 as `X-LeadFlow-Workflow-Key`; matching value is stored in n8n's encrypted credential store, not passed as an n8n container environment variable. |
 | `APP_ENV`, `AUTH_COOKIE_SECURE`, `AUTH_COOKIE_SAMESITE`, `AUTH_ALLOWED_ORIGIN`, `TRUSTED_PROXY_CIDRS` | Explicit dashboard/API security mode, cookie policy, exact browser origin and trusted proxy networks. Production requires secure cookies, HTTPS origin and configured proxy CIDRs. |
 | `SESSION_IDLE_SECONDS`, `SESSION_ABSOLUTE_SECONDS`, `AUTH_RATE_LIMIT_KEY` | Staff session lifetimes and key used for login throttling buckets. |
 | `DASHBOARD_PORT` | Host loopback port for the React/Vite dashboard; defaults 5173. |
@@ -284,7 +290,7 @@ Most tests use mocked HTTP transports, fake DB connections, or static workflow-e
 
 ### Validation status
 
-The earlier recorded validation (2026-12-09) was source/test compilation, `docker compose config -q`, and `git diff --check` passing. The full Python suite did not pass: discovery ended in import errors because dependencies/project imports were unavailable. Historical reports of 44 earlier tests do not verify current code. Subsequent observed native Ubuntu deployment history confirms the manual migration/restoration completed, all four Compose services started, the API and dashboard were accessible, a new administrator was bootstrapped, and dashboard login succeeded. This operational verification does not establish a passing automated test suite. Run backend and frontend suites and validate migrations in an isolated environment before relying on unverified behavior.
+Earlier validation (2026-12-09) recorded source/test compilation, `docker compose config -q`, and `git diff --check` passing; full-suite discovery failed due unavailable dependencies/imports. For the n8n webhook-auth change, all 9 tests in `test_workflow_002_export.py` passed. All 3 tests in `test_workflow_dispatch.py` passed when run with mocked settings/database imports because this host lacks `psycopg` and `fastapi`; normal discovery of workflow tests fails importing those missing packages. Python syntax compilation of the dispatcher and its tests passed. These focused results do not constitute a full test-suite pass. Re-run the backend suite in the provisioned project environment before deployment. Subsequent observed native Ubuntu deployment history confirms manual migration/restoration completed, all four Compose services started, the API and dashboard were accessible, a new administrator was bootstrapped, and dashboard login succeeded. This operational verification does not establish a passing automated test suite.
 
 ### PostgreSQL and n8n backup/restore status
 
@@ -306,6 +312,7 @@ Future backup operations still need a documented, repeatable procedure covering 
 10. **Groq selectable provider** — Groq adapter, strict JSON Schema request, provider setting and classification source migration 010.
 11. **Dashboard and staff auth** — React/Vite operational dashboard and analytics; cookie sessions, Argon2id passwords, admin/staff management, login throttling, CSRF/origin checks, and migration 011.
 12. **Lead intake abuse controls** — streamed 64 KiB request cap, process-local IP token bucket (burst 5/refill 10 per minute), and maximum three concurrent classifications; trusted proxy handling is configuration-controlled.
+13. **n8n webhook authentication (repository)** — API outbox dispatch sends the dedicated workflow header; both webhook exports require Header Auth; Workflow 001's Workflow 002 call uses the header credential. Live n8n credential assignment and rollout remain pending.
 
 These descriptions reflect code/migration/export presence. They do not assert that a real HubSpot request or current live n8n workflow has been tested on the machine receiving this handoff.
 
@@ -315,7 +322,7 @@ These descriptions reflect code/migration/export presence. They do not assert th
 - No lead update/delete API is present. The intake snapshot preserves the submitted raw fields; classification is separate.
 - Human-review/unknown/low-confidence/high/unknown urgency leads are prevented from automatic CRM sync; no approval/release mechanism exists.
 - HubSpot sync runs only when called by its internal API / Workflow 002; no independent scheduled worker for CRM state is present in application code.
-- Live n8n activation and credentials are instance state and cannot be inferred from exports. Exports are inactive and Workflow 002 credential binding is intentionally absent; manual encrypted credential assignment is required.
+- Live n8n activation and credential assignments are instance state and cannot be inferred from exports. Workflow exports declare inactive and omit credential bindings; manually assign the encrypted workflow-key credential on both webhook nodes and Workflow 001's Workflow 002 call during rollout.
 - One installation is intended per customer; this is isolation by deployment, not application-level tenant isolation. There is no tenant model or central customer provisioning system.
 - Migration runner relies on process current working directory being repository root (`Path.cwd()/migrations`) and does not coordinate multiple API replicas via a database advisory lock.
 - Startup migration 010 assumes the source constraint has its PostgreSQL default generated name and that earlier migrations were applied in order. Migration 011 and the complete set should be validated on isolated fresh and upgrade databases before production deployment.
@@ -337,7 +344,7 @@ Core intake/storage, AI classification with conservative review policy, PostgreS
 1. Provision a local isolated test environment and run backend and frontend suites; validate migrations 010 and 011 on fresh and representative upgrade PostgreSQL databases.
 2. Reconcile test status and migration validation records with actual runs.
 3. In a sandbox, verify Groq strict schema behavior and classification quality using synthetic inputs only; compare outcomes against OpenAI before deciding whether Groq remains temporary.
-4. Verify the live n8n instance against repository exports read-only, back up existing workflows, then perform any approved update with activation state and webhook continuity checks.
+4. Back up live n8n workflows and record activation/credential state; assign the workflow-key credential and apply the repository webhook-auth changes in place, preserving activation state and paths. Validate against synthetic data before any approved live execution.
 5. Add safe operational visibility for outbox backlog and CRM retry states; define alerting without logging customer content or secrets.
 6. Define a human-review workflow and explicit approval policy before any way to release held leads to CRM.
 7. Document and test repeatable PostgreSQL/n8n backup procedures, retention/integrity checks, and restore drills, preserving the n8n encryption key; the initial manual restore is complete. Add migration concurrency protection before scaling beyond one API instance.

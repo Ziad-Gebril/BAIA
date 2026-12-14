@@ -44,7 +44,8 @@ def detail_record() -> dict[str, object]:
         },
         "workflow_delivery": {
             "status": "pending", "attempts": 1, "last_attempt_at": None,
-            "next_attempt_at": NOW, "last_error": "synthetic_error", "delivered_at": None,
+            "next_attempt_at": NOW, "last_error": "synthetic_error",
+            "lease_expires_at": None, "delivered_at": None,
         },
         "follow_up_actions": [],
     }
@@ -86,6 +87,19 @@ class DashboardApiTests(unittest.TestCase):
         self.assertEqual(query.call_args.kwargs["page"], 2)
         self.assertEqual(query.call_args.kwargs["page_size"], 10)
 
+    def test_lead_list_accepts_explicit_workflow_recovery_states(self) -> None:
+        for workflow_status in ("retrying", "dispatching", "lease_expired", "not_enqueued"):
+            with self.subTest(workflow_status=workflow_status):
+                payload = {"items": [], "page": 1, "page_size": 25, "total": 0}
+                with patch("leadflow.api.dashboard.dashboard_db.list_leads", return_value=payload) as query:
+                    code, _ = asgi_request("GET", f"/dashboard/leads?workflow_status={workflow_status}")
+                self.assertEqual(code, 200)
+                self.assertEqual(query.call_args.kwargs["workflow_status"], workflow_status)
+
+    def test_terminal_workflow_failure_is_not_an_api_status(self) -> None:
+        code, _ = asgi_request("GET", "/dashboard/leads?workflow_status=failed")
+        self.assertEqual(code, 422)
+
     def test_invalid_filters_and_unbounded_page_size_are_rejected(self) -> None:
         code, _ = asgi_request("GET", "/dashboard/leads?crm_status=unknown")
         self.assertEqual(code, 422)
@@ -103,6 +117,7 @@ class DashboardApiTests(unittest.TestCase):
         self.assertEqual(body["classification"]["model"], "test-model")
         self.assertEqual(body["crm_sync"]["attempt_count"], 0)
         self.assertIsNone(body["workflow_delivery"]["last_attempt_at"])
+        self.assertIsNone(body["workflow_delivery"]["lease_expires_at"])
 
     def test_missing_lead_and_database_outage_have_safe_responses(self) -> None:
         with patch("leadflow.api.dashboard.dashboard_db.get_lead_detail", return_value=None):

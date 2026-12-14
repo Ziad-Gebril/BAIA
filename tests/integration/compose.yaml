@@ -1,0 +1,39 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    command: ["postgres", "-c", "cluster_name=baia_isolated_integration_test"]
+    environment:
+      POSTGRES_DB: leadflow_test
+      POSTGRES_USER: leadflow_test
+      POSTGRES_PASSWORD: leadflow-test-only-password
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+    networks: [integration]
+
+  integration:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    working_dir: /workspace
+    command: ["python", "-m", "unittest", "discover", "-s", "tests/integration", "-v"]
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONPATH: /workspace/tests
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_NAME: leadflow_test
+      DB_USER: leadflow_test
+      DB_PASSWORD: leadflow-test-only-password
+    volumes:
+      - ../..:/workspace:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks: [integration]
+
+networks:
+  integration:
+    internal: true
