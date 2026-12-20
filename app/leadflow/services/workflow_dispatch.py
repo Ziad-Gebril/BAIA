@@ -57,7 +57,7 @@ def dispatch_pending_workflow_events() -> None:
     workflow_api_key = load_auth_settings().workflow_api_key
     url = os.getenv(
         "N8N_NEW_LEAD_WEBHOOK_URL",
-        "http://n8n:5678/webhook/leadflow-new-lead",
+        "http://gateway:8080/webhook/leadflow-new-lead",
     ).strip()
     events = claim_workflow_events()
     for event in events:

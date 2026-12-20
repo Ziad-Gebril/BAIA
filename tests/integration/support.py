@@ -160,8 +160,8 @@ class SimulatedN8n:
     def receive_new_lead(self, request: Request, *, timeout: float):
         if timeout != 10:
             raise AssertionError("The dispatcher timeout contract changed.")
-        if request.full_url != "http://n8n:5678/webhook/leadflow-new-lead":
-            raise AssertionError("The dispatcher did not target the expected internal webhook.")
+        if request.full_url != "http://gateway:8080/webhook/leadflow-new-lead":
+            raise AssertionError("The dispatcher did not target the authenticated gateway webhook.")
         if request.get_header("X-leadflow-workflow-key") != TEST_WORKFLOW_KEY:
             raise AssertionError("The simulated n8n webhook received no valid workflow credential.")
         event = json.loads(request.data or b"{}")

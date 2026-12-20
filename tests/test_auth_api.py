@@ -295,7 +295,7 @@ class ProtectedRouteTests(unittest.TestCase):
         self.assertEqual(staff_code, 200)
         self.assertEqual(workflow_code, 401)
 
-    def test_workflow_key_is_limited_to_lead_fetch_and_followup(self) -> None:
+    def test_workflow_key_cannot_read_full_lead_but_staff_session_can(self) -> None:
         lead_id = uuid4()
         lead = {
             "id": lead_id, "full_name": "Synthetic Lead", "email": "lead@example.com",
@@ -306,16 +306,31 @@ class ProtectedRouteTests(unittest.TestCase):
         }
         with patch.dict(os.environ, auth_environment()), patch(
             "leadflow.api.leads.get_lead", return_value=lead,
-        ):
-            allowed, body, _ = asgi_request(
+        ) as get_lead:
+            valid_workflow_key, _, _ = asgi_request(
                 "GET", f"/leads/{lead_id}", headers={"X-LeadFlow-Workflow-Key": TEST_WORKFLOW_KEY},
+            )
+            missing_key, _, _ = asgi_request("GET", f"/leads/{lead_id}")
+            wrong_workflow_key, _, _ = asgi_request(
+                "GET", f"/leads/{lead_id}", headers={"X-LeadFlow-Workflow-Key": "wrong-key"},
+            )
+            staff_code, body, _ = asgi_request(
+                "GET", f"/leads/{lead_id}", token=TEST_TOKEN,
             )
             denied_detail, _, _ = asgi_request(
                 "GET", f"/leads/{lead_id}/workflow-delivery",
                 headers={"X-LeadFlow-Workflow-Key": TEST_WORKFLOW_KEY},
             )
-        self.assertEqual(allowed, 200)
+        self.assertEqual(valid_workflow_key, 401)
+        self.assertEqual(missing_key, 401)
+        self.assertEqual(wrong_workflow_key, 401)
+        self.assertEqual(staff_code, 200)
         self.assertEqual(body["id"], str(lead_id))
+        self.assertEqual(
+            set(body),
+            {"id", "full_name", "email", "company", "phone", "message", "created_at", "classification"},
+        )
+        get_lead.assert_called_once_with(lead_id)
         self.assertEqual(denied_detail, 401)
 
         followup = {"id": uuid4(), "lead_id": lead_id,

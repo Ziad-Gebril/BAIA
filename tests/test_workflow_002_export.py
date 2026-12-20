@@ -43,14 +43,16 @@ class Workflow002ExportTests(unittest.TestCase):
         call = self.w2_nodes["Call FastAPI CRM Sync"]
         self.assertEqual(call["parameters"]["genericAuthType"], "httpHeaderAuth")
 
-    def test_both_webhooks_require_header_auth_without_changing_paths(self) -> None:
+    def test_gateway_authenticates_both_webhooks_without_n8n_auth_persistence(self) -> None:
         w1_webhook = self.w1_nodes["New Lead Webhook"]
         self.assertEqual(w1_webhook["parameters"]["path"], "leadflow-new-lead")
-        self.assertEqual(w1_webhook["parameters"]["authentication"], "headerAuth")
+        self.assertEqual(w1_webhook["parameters"]["authentication"], "none")
+        self.assertEqual(w1_webhook["parameters"]["responseMode"], "responseNode")
 
         w2_webhook = self.w2_nodes["CRM Sync Webhook"]
         self.assertEqual(w2_webhook["parameters"]["path"], "leadflow-crm-sync")
-        self.assertEqual(w2_webhook["parameters"]["authentication"], "headerAuth")
+        self.assertEqual(w2_webhook["parameters"]["authentication"], "none")
+        self.assertEqual(w2_webhook["parameters"]["responseMode"], "onReceived")
 
     def test_w1_internal_w2_request_uses_generic_header_auth(self) -> None:
         request = self.w1_nodes["Queue Workflow 002 CRM Sync"]
@@ -58,8 +60,9 @@ class Workflow002ExportTests(unittest.TestCase):
         self.assertEqual(request["parameters"]["genericAuthType"], "httpHeaderAuth")
         self.assertEqual(
             request["parameters"]["url"],
-            "http://n8n:5678/webhook/leadflow-crm-sync",
+            "http://api:8000/webhook/leadflow-crm-sync",
         )
+        self.assertEqual(request["parameters"]["method"], "POST")
 
     def test_all_export_connections_reference_existing_nodes(self) -> None:
         for workflow in (self.w1, self.w2):
@@ -134,15 +137,22 @@ class Workflow002ExportTests(unittest.TestCase):
             self.w1["connections"]["Normal Follow-up Is Queued"]["main"][0][0]["node"],
             "Queue Workflow 002 CRM Sync",
         )
+        follow_up = self.w1_nodes["Record Idempotent Follow-up"]
+        self.assertEqual(
+            follow_up["parameters"]["url"],
+            "={{ 'http://api:8000/leads/' + $json.lead_id + '/follow-ups' }}",
+        )
 
     def test_w2_calls_internal_endpoint_with_uuid_only_and_retries_boundedly(self) -> None:
         webhook = self.w2_nodes["CRM Sync Webhook"]
         self.assertEqual(webhook["parameters"]["path"], "leadflow-crm-sync")
-        self.assertEqual(webhook["parameters"]["authentication"], "headerAuth")
+        self.assertEqual(webhook["parameters"]["authentication"], "none")
         self.assertEqual(webhook["parameters"]["responseMode"], "onReceived")
         call = self.w2_nodes["Call FastAPI CRM Sync"]
-        self.assertIn("/internal/leads/", call["parameters"]["url"])
-        self.assertIn("/crm-sync", call["parameters"]["url"])
+        self.assertEqual(
+            call["parameters"]["url"],
+            "={{ 'http://api:8000/internal/leads/' + $json.lead_id + '/crm-sync' }}",
+        )
         self.assertEqual(call["maxTries"], 3)
         self.assertTrue(call["retryOnFail"])
 

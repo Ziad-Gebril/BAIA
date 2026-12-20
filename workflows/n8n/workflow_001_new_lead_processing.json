@@ -6,7 +6,7 @@
         "httpMethod": "POST",
         "path": "leadflow-new-lead",
         "responseMode": "responseNode",
-        "authentication": "headerAuth",
+        "authentication": "none",
         "options": {}
       },
       "id": "deab4494-0cec-4cae-a52c-84edc7821818",
@@ -252,7 +252,7 @@
     {
       "parameters": {
         "method": "POST",
-        "url": "http://n8n:5678/webhook/leadflow-crm-sync",
+        "url": "http://api:8080/webhook/leadflow-crm-sync",
         "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth",
         "sendBody": true,

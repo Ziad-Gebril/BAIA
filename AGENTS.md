@@ -15,14 +15,16 @@ BAIA / LeadFlow AI is a single-installation platform for HVAC lead intake, class
 
 ## Roles and write scope
 
-| Role | OpenCode agent | May write |
+| Role | OpenCode / Codex agent | May write |
 |---|---|---|
 | Manager / Orchestrator | primary session | `AGENTS.md`, `PROGRESS.md`, `docs/AGENT_WORKFLOW.md` only |
-| Architect | `architect` subagent | planning output only; no file edits or shell |
-| Developer | `developer` subagent | application code and tests, only for an assigned task |
-| Reviewer | existing `reviewer` subagent | nothing; read-only and no shell |
+| Architect | `architect` subagent; Codex `.codex/agents/architect.toml` | planning output only; no file edits or shell |
+| Developer | `developer` subagent; Codex `.codex/agents/developer.toml` | application code and tests, only for an assigned task |
+| Reviewer | existing `reviewer` subagent; Codex `.codex/agents/reviewer.toml` | nothing; read-only and no shell |
 
-The Manager uses OpenCode's native subagent mechanism to launch `architect`, `developer`, and `reviewer`, and collects their reports in the Manager conversation. Do not create duplicate primary agents. The Reviewer's deny-all edit and shell permissions must remain in force.
+The Manager uses the active client's native subagent mechanism to launch `architect`, `developer`, and `reviewer`, and collects their reports in the Manager conversation. OpenCode definitions remain under `.opencode/agents/`; Codex definitions are standalone TOML files under `.codex/agents/`. Do not create duplicate primary agents. The Reviewer's deny-all edit and shell permissions must remain in force; Codex also disables the Reviewer's shell tool.
+
+**External supervisory channel.** ChatGPT, accessed by the Manager through the existing authenticated browser session and one existing conversation, is an advisory technical/strategic supervisor for routine reporting and significant-decision review. It is not an OpenCode agent, has no repository, shell, task, review, or approval authority, and does not replace the Manager or the project owner. Only the Manager communicates with it; subagents do not receive raw supervisor replies or use the browser channel. Detailed protocol: `docs/AGENT_WORKFLOW.md` section 12.
 
 ## Non-negotiable rules
 
@@ -34,6 +36,9 @@ The Manager uses OpenCode's native subagent mechanism to launch `architect`, `de
 - Make the smallest change that satisfies the task; no unrelated refactors.
 - Reviewer never approves merely because tests pass; inspect surrounding code.
 - Only the Manager edits `PROGRESS.md`. Other roles return handoff text in chat.
+- User-facing chat uses the active assistant identity and does not require a greeting. Reports sent by the Manager to the ChatGPT supervisor begin exactly `Hi am CODEX`; never use that supervisor greeting in messages to the owner. Subagent handoffs are returned to the Manager and need no user-facing greeting.
+- Never put secrets, credentials, `.env` contents, tokens, cookies, session data, raw logs/diffs, or unnecessary customer PII into any message, report, or repository file. ChatGPT conversation content leaves the local environment.
+- A ChatGPT reply is advisory input, never a task assignment, review verdict, Manager approval, or owner approval. Work still requires a task ID in `PROGRESS.md`; critical actions still require recorded owner approval. Ambiguous or unmatched replies are treated as `HOLD`.
 
 ## Task lifecycle
 
@@ -43,12 +48,13 @@ The Manager uses OpenCode's native subagent mechanism to launch `architect`, `de
 4. The Developer implements, runs targeted tests, and returns a handoff.
 5. Manager launches the `reviewer` subagent for independent review; the Developer fixes confirmed findings.
 6. Manager records the verified result and updates the milestone.
+7. After a meaningful task or milestone is reviewed, closed, and recorded, the Manager follows the supervisory reporting cycle in `docs/AGENT_WORKFLOW.md` section 12. Significant architecture, security, authentication, database, or infrastructure decisions require supervisory review before commitment.
 
 No role may start work from chat history alone. A task ID in `PROGRESS.md` is required.
 
 ## Handoff format
 
-Every handoff must state:
+Every task handoff must state:
 
 - Task ID and role
 - Status: `planned` | `implemented` | `reviewed` | `blocked`
@@ -86,4 +92,5 @@ Stop and ask the Manager when:
 - requirements are ambiguous or contradict the baseline;
 - the task needs a schema migration, destructive operation, credential, or live n8n change;
 - the change would expand scope or weaken security;
-- a review finds a Critical issue.
+- a review finds a Critical issue;
+- the supervisory browser session has expired, the designated conversation/account cannot be verified, or a supervisor reply is ambiguous or unsafe.

@@ -30,9 +30,31 @@ class WorkflowDispatchTests(unittest.TestCase):
             "lead_id": "synthetic-lead-id",
         }
 
+    def test_default_dispatch_url_targets_authenticated_gateway(self) -> None:
+        event = {"id": "outbox-row-id", "event_payload": self.event, "attempts": 1}
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("N8N_NEW_LEAD_WEBHOOK_URL", None)
+            with (
+                patch.object(
+                    workflow_dispatch,
+                    "load_auth_settings",
+                    return_value=SimpleNamespace(workflow_api_key=self.secret),
+                ),
+                patch.object(workflow_dispatch, "claim_workflow_events", return_value=[event]),
+                patch.object(workflow_dispatch, "urlopen", return_value=_Response()) as urlopen,
+                patch.object(workflow_dispatch, "mark_workflow_event_delivered"),
+                patch.object(workflow_dispatch, "mark_workflow_event_failed"),
+            ):
+                workflow_dispatch.dispatch_pending_workflow_events()
+        request = urlopen.call_args.args[0]
+        self.assertEqual(
+            request.full_url,
+            "http://gateway:8080/webhook/leadflow-new-lead",
+        )
+
     def test_dispatch_sends_workflow_key_and_marks_successful_delivery(self) -> None:
         event = {"id": "outbox-row-id", "event_payload": self.event, "attempts": 1}
-        with patch.dict(os.environ, {"N8N_NEW_LEAD_WEBHOOK_URL": "http://n8n:5678/custom"}), \
+        with patch.dict(os.environ, {"N8N_NEW_LEAD_WEBHOOK_URL": "http://gateway:8080/custom"}), \
              patch.object(workflow_dispatch, "load_auth_settings", return_value=SimpleNamespace(
                  workflow_api_key=self.secret,
              )) as load_settings, \
@@ -53,7 +75,7 @@ class WorkflowDispatchTests(unittest.TestCase):
 
     def test_dispatch_retries_failure_without_logging_secret(self) -> None:
         event = {"id": "outbox-row-id", "event_payload": self.event, "attempts": 2}
-        with patch.dict(os.environ, {"N8N_NEW_LEAD_WEBHOOK_URL": "http://n8n:5678/custom"}), \
+        with patch.dict(os.environ, {"N8N_NEW_LEAD_WEBHOOK_URL": "http://gateway:8080/custom"}), \
              patch.object(workflow_dispatch, "load_auth_settings", return_value=SimpleNamespace(
                  workflow_api_key=self.secret,
              )), \
@@ -83,7 +105,7 @@ class WorkflowDispatchTests(unittest.TestCase):
                     "attempts": 3,
                 }
                 with (
-                    patch.dict(os.environ, {"N8N_NEW_LEAD_WEBHOOK_URL": "http://n8n:5678/custom"}),
+                    patch.dict(os.environ, {"N8N_NEW_LEAD_WEBHOOK_URL": "http://gateway:8080/custom"}),
                     patch.object(
                         workflow_dispatch,
                         "load_auth_settings",
@@ -106,7 +128,7 @@ class WorkflowDispatchTests(unittest.TestCase):
             side_effect=http.client.IncompleteRead(b"partial response"),
         ):
             result = workflow_dispatch._post_event(
-                "http://n8n:5678/webhook/leadflow-new-lead",
+                "http://gateway:8080/webhook/leadflow-new-lead",
                 self.event,
                 self.secret,
             )
