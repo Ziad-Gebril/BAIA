@@ -1,0 +1,7 @@
+Email: baia-smoke@example.com
+Password: Aa9!b8f7d971be548bdb83e2842190432412a5ec85b4392541a0
+
+
+Limit reset command:
+ docker exec -i baia-mainline-smoke-db-1 sh -c \
+  'psql -U "$POSTGRES_USER" -d leadflow -c "DELETE FROM dashboard_login_limits;"'
