@@ -1,0 +1,86 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    name: Backend unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.12'
+      - name: Install backend
+        run: python -m pip install .
+      - name: Run backend unit tests
+        run: PYTHONPATH=app python -m unittest discover -s tests -v
+
+  frontend:
+    name: Frontend tests and build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '22'
+      - name: Install frontend dependencies
+        run: npm ci
+      - name: Run frontend tests
+        run: npm test
+      - name: Build frontend
+        run: npm run build
+
+  integration:
+    name: PostgreSQL integration tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CI_INTEGRATION_PROJECT: baia-ci-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Run isolated lifecycle tests
+        run: |
+          docker compose --env-file /dev/null --project-name "$CI_INTEGRATION_PROJECT" \
+            --file tests/integration/compose.yaml run --build --rm integration
+      - name: Remove integration containers and network
+        if: ${{ always() }}
+        run: |
+          docker compose --env-file /dev/null --project-name "$CI_INTEGRATION_PROJECT" \
+            --file tests/integration/compose.yaml down --remove-orphans
+
+  compose-config:
+    name: Compose configuration
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Validate Compose configuration with synthetic settings
+        env:
+          APP_ENV: production
+          AUTH_COOKIE_SECURE: 'true'
+          AUTH_ALLOWED_ORIGIN: https://ci.example.invalid
+          AUTH_RATE_LIMIT_KEY: ci-only-placeholder-rate-limit-key
+          LEADFLOW_WORKFLOW_API_KEY: ci-only-placeholder-workflow-key
+          LEADFLOW_DB_PASSWORD: ci-only-placeholder-leadflow-db-password
+          LEADFLOW_INTERNAL_API_KEY: ci-only-placeholder-internal-api-key
+          POSTGRES_ADMIN_PASSWORD: ci-only-placeholder-postgres-password
+          N8N_DB_PASSWORD: ci-only-placeholder-n8n-db-password
+          N8N_ENCRYPTION_KEY: ci-only-placeholder-n8n-encryption-key
+        run: docker compose --env-file /dev/null --file compose.yaml config -q

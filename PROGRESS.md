@@ -1,8 +1,8 @@
 # BAIA — Progress and Coordination Ledger
 
-**Last updated:** 2026-12-14  
+**Last updated:** 2026-12-23
 **Owner:** Manager / Orchestrator  
-**Status:** Native subagent delegation prepared; no feature work started.
+**Status:** Regular BAIA development resumed on `baia-mainline` from `40df2ea`.
 
 This ledger is the shared handoff bus. Only the Manager edits it. Role subagents return handoff text to the Manager; the Manager records the verified result here.
 
@@ -20,7 +20,7 @@ This ledger is the shared handoff bus. Only the Manager edits it. Role subagents
 | ID | Milestone | Owner | Status | Exit criteria |
 |---|---|---|---|---|
 | M0 | Agent environment and coordination | Manager | `done` | Shared instructions, ledger, workflow doc, Architect/Developer/Reviewer subagents exist and are verified |
-| M1 | Trust the baseline | Manager + Developer | `planned` | Documentation drift fixed; CI covers unit, frontend, integration, Compose config; Workflow 002 retention decision recorded |
+| M1 | Trust the baseline | Manager + Developer | `in_progress` | Documentation drift fixed; CI covers unit, frontend, integration, Compose config; Workflow 002 retention decision recorded |
 | M2 | Safe live n8n rollout | Manager + Developer | `blocked` | Approval and live access; backups, credentials, W2-before-W1 activation, synthetic-path validation |
 | M3 | Reliability baseline | Developer | `planned` | Connection pool, bounded CRM transaction, advisory-locked migrations, consistent DB error mapping, outbox/CRM metrics |
 | M4 | Operations readiness | Developer | `planned` | Automated backups and restore drill, alerting, pinned images and dependencies |
@@ -37,17 +37,15 @@ This ledger is the shared handoff bus. Only the Manager edits it. Role subagents
 | ENV-004 | Create read-only Architect subagent | Manager | `done` | n/a | `.opencode/agents/architect.md`; edit, shell, and subagent denied |
 | ENV-005 | Create controlled Developer subagent | Manager | `done` | n/a | `.opencode/agents/developer.md`; approval gate, path-scoped edits, allowlisted shell |
 | ENV-006 | Verify native delegation and permissions | Manager | `done` | n/a | All three subagents discovered; readiness pings returned ARCHITECT READY, DEVELOPER READY, REVIEWER READY |
-
-No feature, schema, infrastructure, or workflow task is assigned.
+| SEC-001 | Restore the restriction on workflow-key access to full lead details and its regression tests | Manager + Architect + Developer + Reviewer | `done` | `APPROVED` | Commit `cd0f7f9` contains only the lead API fix and authorization tests. Full local backend suite: 146 passed. |
+| CI-001 | Add CI for backend unit tests, frontend tests and build, isolated PostgreSQL integration, and Compose config | Manager + Architect + Developer + Reviewer | `review` | `APPROVED` | Workflow YAML, shell syntax and both Compose configs checked. Local backend: 146 passed. Frontend: 12 passed and build passed. Hosted CI and PostgreSQL integration execution pending. |
 
 ## Backlog candidates (not assigned)
 
 | Candidate | Scope | Suggested owner | Priority |
 |---|---|---|---|
 | DOC-001 | Reconcile handoff/README drift; document integration harness; resolve Workflow 002 retention inconsistency | Developer | P0 |
-| CI-001 | Add CI for backend unit, frontend, integration Compose, and Compose config | Developer | P0 |
 | N8N-001 | Verify Workflow 002 retention behavior on 2.50.8; align export with Compose | Developer | P0 |
-| SEC-001 | Decide and enforce workflow-key scope; document or restrict PII access | Architect then Developer | P0 |
 | REL-001 | Add connection pool; shorten CRM lock/transaction window | Developer | P1 |
 | REL-002 | Add migration advisory lock and upgrade-path test | Developer | P1 |
 | OPS-001 | Backup/restore automation, alerting, image and dependency pinning | Developer | P1 |
@@ -70,13 +68,13 @@ These results come from the completed investigation. Do not rerun the full suite
 
 | Item | Needed decision or access | Owner | Status |
 |---|---|---|---|
-| First milestone | Confirm whether to start with M1 (documentation/CI) or another milestone | User | `open` |
+| First milestone | Start M1 with CI-001 | User | `done` |
 | Live n8n | Approval and access to back up, bind credentials, and activate W2 then W1 | User | `blocked` |
-| Workflow-key scope | Accept documented PII access or restrict to narrow routing/follow-up endpoints | User + Architect | `open` |
+| Workflow-key scope | Full lead details require a dashboard session; narrow routing and follow-up access remains available | Manager + Developer | `done` |
 | Workflow 002 retention | Determine whether Compose env or export settings are authoritative on 2.50.8 | User + Developer | `open` |
 | Migration upgrade path | Representative pre-011 database for an isolated upgrade test | User | `open` |
 | Production ingress/backup | Confirm reverse proxy/TLS, backup retention, and restore expectations | User | `open` |
-| Commit policy | Confirm when commits are allowed | User | `open` |
+| Publication of SEC-001 and CI-001 | The owner directed preparation of separate local commits. Pushing `baia-mainline` and triggering hosted CI require separate authorization. | User | `open` |
 
 ## Handoff log
 
@@ -96,4 +94,4 @@ These results come from the completed investigation. Do not rerun the full suite
 
 ## Next action
 
-User selects the first milestone or task. Manager will create the task brief, launch the Architect subagent for planning, and record the approved plan here.
+Verify all four jobs in the first hosted CI-001 run under M1 after the owner approves publication. Then close the remaining M1 documentation and Workflow 002 retention items. The recommended first product task is FEAT-001: add an audited staff decision for leads held for review, using the existing dashboard review filter. Plan the release behavior separately from notifications.
