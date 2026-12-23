@@ -3,12 +3,15 @@
 import json
 import contextlib
 import copy
+import subprocess
+import shlex
 import io
 import os
 from pathlib import Path
 import stat
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import host_firewall_checks as firewall
 import recovery_state as recovery
@@ -89,6 +92,18 @@ class RecoveryStateTests(unittest.TestCase):
             recovery.load_manifest(self.run_dir, self.run_id, os.geteuid())
         manifest_path.write_text(json.dumps(original))
         manifest_path.chmod(0o600)
+
+    def test_new_disposable_topology_is_pinned_and_mixed_addresses_are_rejected(self):
+        self.assertEqual(
+            recovery.validate_pinned_topology("10.253.241.10", "10.253.241.20", "10.253.241.0/24"),
+            {"api_ip": "10.253.241.10", "n8n_ip": "10.253.241.20", "subnet": "10.253.241.0/24"},
+        )
+        self.assertEqual(
+            recovery.validate_pinned_topology("10.253.242.10", "10.253.242.20", "10.253.242.0/24"),
+            {"api_ip": "10.253.242.10", "n8n_ip": "10.253.242.20", "subnet": "10.253.242.0/24"},
+        )
+        with self.assertRaisesRegex(ValueError, "pinned"):
+            recovery.validate_pinned_topology("10.253.241.10", "10.253.240.20", "10.253.241.0/24")
 
     def test_initial_state_is_published_atomically_as_a_complete_directory(self):
         stage_id = "n8n-r7-host-112233445566"
@@ -180,6 +195,129 @@ class RecoveryStateTests(unittest.TestCase):
         self.assertTrue(recovery.finalize_receipt(self.run_dir, self.run_id, os.geteuid()))
         self.assertFalse(self.env.exists())
         self.assertTrue((self.run_dir / recovery.CONTAINERS_NAME).exists())
+
+    def test_completion_receipt_validation_is_read_only_after_manifest_removal(self):
+        recovery.complete_run(self.run_dir, self.run_id, os.geteuid())
+        receipt_path = self.run_dir / "completion.json"
+        inventory_paths = [self.run_dir / recovery.CONTAINERS_NAME, self.run_dir / recovery.NETWORKS_NAME]
+        before = {path: path.read_bytes() for path in [receipt_path, *inventory_paths]}
+
+        receipt = recovery.validate_completion_receipt(self.run_dir, self.run_id, os.geteuid())
+
+        self.assertEqual(receipt["status"], "cleaned")
+        self.assertEqual(receipt["run_id"], self.run_id)
+        self.assertEqual({path: path.read_bytes() for path in before}, before)
+        for name in (recovery.MANIFEST_NAME, recovery.ENV_NAME, recovery.V4_NAME, recovery.V6_NAME):
+            self.assertFalse((self.run_dir / name).exists())
+
+    def test_completion_receipt_validation_rejects_wrong_identity_digest_and_missing_inventory(self):
+        recovery.complete_run(self.run_dir, self.run_id, os.geteuid())
+        receipt_path = self.run_dir / "completion.json"
+        original = json.loads(receipt_path.read_text())
+        for mutate, remove_inventory in (
+            (lambda value: value.update(run_id="n8n-r7-host-000000000000"), None),
+            (lambda value: value["docker_inventory"][recovery.CONTAINERS_NAME].update(sha256="x" * 64), None),
+            (lambda value: value["docker_inventory"][recovery.CONTAINERS_NAME].update(sha256="0" * 64), None),
+            (lambda value: None, recovery.NETWORKS_NAME),
+        ):
+            receipt_path.write_text(json.dumps(original))
+            receipt_path.chmod(0o600)
+            mutate_receipt = json.loads(receipt_path.read_text())
+            mutate(mutate_receipt)
+            receipt_path.write_text(json.dumps(mutate_receipt))
+            receipt_path.chmod(0o600)
+            if remove_inventory:
+                (self.run_dir / remove_inventory).unlink()
+            with self.assertRaises((ValueError, OSError)):
+                recovery.validate_completion_receipt(self.run_dir, self.run_id, os.geteuid())
+            if remove_inventory:
+                (self.run_dir / remove_inventory).write_text("restored inventory\n")
+                (self.run_dir / remove_inventory).chmod(0o600)
+
+    def test_completion_receipt_validation_rejects_unsafe_permissions(self):
+        recovery.complete_run(self.run_dir, self.run_id, os.geteuid())
+        receipt_path = self.run_dir / "completion.json"
+        receipt_path.chmod(0o644)
+        with self.assertRaises(ValueError):
+            recovery.validate_completion_receipt(self.run_dir, self.run_id, os.geteuid())
+        receipt_path.chmod(0o600)
+        (self.run_dir / recovery.CONTAINERS_NAME).chmod(0o644)
+        with self.assertRaises(ValueError):
+            recovery.validate_completion_receipt(self.run_dir, self.run_id, os.geteuid())
+
+    def test_ipam_failure_receipt_is_strict_root_only_and_survives_completion(self):
+        digest = "a" * 64
+        recovery.record_failure_receipt(
+            self.run_dir, self.run_id, "candidate_ipam", "overlap", digest, os.geteuid(), require_root=False
+        )
+        receipt_path = self.run_dir / recovery.FAILURE_NAME
+        receipt = recovery.load_failure_receipt(self.run_dir, self.run_id, os.geteuid())
+        self.assertEqual(receipt, {
+            "schema": 1,
+            "run_id": self.run_id,
+            "stage": "candidate_ipam",
+            "category": "overlap",
+            "evidence_sha256": digest,
+        })
+        self.assertEqual(stat.S_IMODE(receipt_path.stat().st_mode), 0o600)
+        self.assertEqual(receipt_path.stat().st_uid, os.geteuid())
+        self.assertNotIn("synthetic-secret-value", receipt_path.read_text())
+        self.assertNotIn("before-id", receipt_path.read_text())
+        with self.assertRaises(FileExistsError):
+            recovery.record_failure_receipt(
+                self.run_dir, self.run_id, "candidate_ipam", "invalid_inventory", "b" * 64,
+                os.geteuid(), require_root=False,
+            )
+
+        recovery.complete_run(self.run_dir, self.run_id, os.geteuid())
+        self.assertTrue(receipt_path.exists())
+        self.assertFalse(self.env.exists())
+        self.assertEqual(recovery.load_failure_receipt(self.run_dir, self.run_id, os.geteuid()), receipt)
+
+    def test_ipam_failure_receipt_rejects_untrusted_fields_and_permissions(self):
+        with patch.object(recovery.os, "geteuid", return_value=1000), self.assertRaises(ValueError):
+            recovery.record_failure_receipt(
+                self.run_dir, self.run_id, "candidate_ipam", "overlap", "a" * 64, 1000
+            )
+        for stage, category, digest in (
+            ("other", "overlap", "a" * 64),
+            ("candidate_ipam", "unknown", "a" * 64),
+            ("candidate_ipam", "overlap", "A" * 64),
+            ("candidate_ipam", "overlap", "a" * 63),
+        ):
+            with self.subTest(stage=stage, category=category, digest_length=len(digest)), self.assertRaises(ValueError):
+                recovery.record_failure_receipt(
+                    self.run_dir, self.run_id, stage, category, digest, os.geteuid(), require_root=False
+                )
+        with self.assertRaises(ValueError):
+            recovery.record_failure_receipt(
+                self.run_dir, "not-a-run-id", "candidate_ipam", "overlap", "a" * 64,
+                os.geteuid(), require_root=False,
+            )
+        recovery.record_failure_receipt(
+            self.run_dir, self.run_id, "candidate_ipam", "invalid_inventory", "c" * 64,
+            os.geteuid(), require_root=False,
+        )
+        receipt_path = self.run_dir / recovery.FAILURE_NAME
+        receipt_path.chmod(0o644)
+        with self.assertRaises(ValueError):
+            recovery.load_failure_receipt(self.run_dir, self.run_id, os.geteuid())
+        receipt_path.chmod(0o600)
+        invalid_receipts = (
+            {
+                "schema": 1, "run_id": self.run_id, "stage": "candidate_ipam",
+                "category": "invalid_inventory", "evidence_sha256": "c" * 64, "extra": "rejected",
+            },
+            {
+                "schema": True, "run_id": self.run_id, "stage": "candidate_ipam",
+                "category": "invalid_inventory", "evidence_sha256": "c" * 64,
+            },
+            [],
+        )
+        for invalid in invalid_receipts:
+            receipt_path.write_text(json.dumps(invalid))
+            with self.subTest(receipt_type=type(invalid).__name__), self.assertRaises(ValueError):
+                recovery.load_failure_receipt(self.run_dir, self.run_id, os.geteuid())
 
     def test_pre_run_inventory_rejects_project_and_all_six_expected_network_collisions(self):
         project = self.run_id
@@ -524,6 +662,30 @@ class RecoveryStateTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             firewall.validate_recovery_routes(json.dumps([{"dst": "172.30.0.0/16", "dev": "r7a1b2c3d4e5f6"}]), "172.30.240.0/24", "r7a1b2c3d4e5f6")
 
+    def test_recovery_route_accepts_owned_bridge_local_table_entries_only(self):
+        subnet, bridge = "172.30.240.0/24", "r7a1b2c3d4e5f6"
+        owned = [
+            {"dst": "default", "dev": "eth0"},
+            {"dst": subnet, "dev": bridge, "protocol": "kernel", "scope": "link"},
+            {"type": "local", "dst": "172.30.240.1", "dev": bridge, "table": "local"},
+            {"type": "broadcast", "dst": "172.30.240.255", "dev": bridge, "table": "local"},
+        ]
+        firewall.validate_recovery_routes(json.dumps(owned), subnet, bridge)
+        for extra in (
+            {"type": "local", "dst": "172.30.240.1", "dev": "eth1", "table": "local"},
+            {"dst": "172.30.240.9", "dev": bridge},
+            {"type": "unicast", "dst": "172.30.240.9", "dev": bridge, "table": "local"},
+            {"type": "broadcast", "dst": "172.30.240.0/25", "dev": bridge, "table": "local"},
+            {"dst": subnet, "dev": "eth1"},
+        ):
+            with self.assertRaises(ValueError):
+                firewall.validate_recovery_routes(json.dumps(owned + [extra]), subnet, bridge)
+
+    def test_project_down_enables_every_profile_used_by_up(self):
+        script = Path(__file__).with_name("run_native_host_validation.sh").read_text()
+        line = next(row for row in script.splitlines() if row.startswith("compose_project_down()"))
+        self.assertIn("--profile baseline --profile full down --remove-orphans", line)
+
     def test_exact_normalization_preserves_unrelated_rules_and_rejects_nonempty_unknown_chain(self):
         chain, bridge = "BR7_A1B2C3D4E5F6", "r7a1b2c3d4e5f6"
         rules = firewall.expected_policy_rules(chain, bridge, "172.30.240.10", "172.30.240.20")
@@ -685,6 +847,123 @@ class RecoveryStateTests(unittest.TestCase):
         self.assertIn('docker --context "$docker_context" ps -aq --filter "label=com.docker.compose.project=$project"', script)
         self.assertIn('docker --context "$docker_context" ps -aq --filter "name=$project"', script)
         self.assertIn('checkpoint_operation firewall_rule_3 intent', script)
+
+    def test_recovery_guards_baseline_before_destructive_steps_and_receipt(self):
+        script = Path(__file__).with_name("run_native_host_validation.sh").read_text()
+        body = script[script.index("recover_run() {"):script.index("assert_policy_present() {")]
+        self.assertLess(body.index("verify_preserved_baseline\n  capture_project_inventory"), body.index("compose_project_down || fail recovery_scoped_compose_down"))
+        self.assertLess(body.index("verify_preserved_baseline\n    resources_may_exist=1"), body.index("compose_project_down || fail recovery_scoped_compose_down"))
+        self.assertLess(body.rindex("verify_preserved_baseline"), body.index("recovery_state.py\" complete"))
+
+    def test_normal_cleanup_final_guard_precedes_receipt_and_diagnostics_removal(self):
+        script = Path(__file__).with_name("run_native_host_validation.sh").read_text()
+        body = script[script.index("cleanup() {"):script.index("handle_signal() {")]
+        final_guard = body.rindex("verify_preserved_baseline")
+        receipt = body.index('recovery_state.py" complete')
+        diagnostics = body.index('rm -rf -- "$runtime_dir"', receipt)
+        self.assertLess(final_guard, receipt)
+        self.assertLess(receipt, diagnostics)
+
+    def test_failed_baseline_guard_stops_normal_cleanup_and_preserves_runtime_evidence(self):
+        script = Path(__file__).with_name("run_native_host_validation.sh").read_text()
+        cleanup = script[script.index("cleanup() {"):script.index("handle_signal() {")]
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = Path(directory) / "runtime"
+            runtime.mkdir()
+            (runtime / "evidence").write_text("preserve")
+            command = f'''set -Eeuo pipefail
+runtime_dir={shlex.quote(str(runtime))}
+recovery_dir=/nonexistent
+project=n8n-r7-host-000000000001 subnet=10.253.241.0/24
+baseline_evidence_only=false preflight_only=false recovery_mode=false
+resources_may_exist=1 project_created=1 policy_installed=1 recovery_completed=0
+state_was_published=false staging_dir= env_file= baseline_before= baseline_v6_before=
+expected_compose_version=x script_dir=/tmp
+verify_preserved_baseline() {{ echo guard-failed; return 1; }}
+fail() {{ echo fail-$1; exit 42; }}
+down_project() {{ echo down-called; }}
+cleanup_owned_policy() {{ echo firewall-remove-called; }}
+print_recovery_command() {{ echo recovery-command-called; }}
+python3() {{ echo receipt-called; }}
+rm() {{ echo diagnostics-remove-called; }}
+{cleanup}
+cleanup
+'''
+            result = subprocess.run(["bash", "-c", command], capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("guard-failed", result.stdout)
+            self.assertNotIn("down-called", result.stdout)
+            self.assertNotIn("firewall-remove-called", result.stdout)
+            self.assertNotIn("receipt-called", result.stdout)
+            self.assertNotIn("diagnostics-remove-called", result.stdout)
+            self.assertTrue((runtime / "evidence").exists())
+
+    def test_failed_baseline_guard_stops_recovery_before_compose_or_policy_cleanup(self):
+        script = Path(__file__).with_name("run_native_host_validation.sh").read_text()
+        recovery_body = script[script.index("recover_run() {"):script.index("assert_policy_present() {")]
+        command = f'''set -Eeuo pipefail
+script_dir=/tmp recovery_dir=/tmp project=n8n-r7-host-000000000001 runtime_dir=/tmp
+inventory_profile=baseline baseline_before=/dev/null user_baseline_file=/dev/null
+chain=BR7_TEST bridge=r7test api_ip=10.253.241.10 n8n_ip=10.253.241.20 subnet=10.253.241.0/24
+resources_may_exist=0 compose_context=default docker_context=default
+verify_preserved_baseline() {{ echo guard-failed; return 1; }}
+capture_project_inventory() {{ echo inventory-called; }}
+compose_project_down() {{ echo down-called; }}
+cleanup_owned_policy() {{ echo firewall-remove-called; }}
+fail() {{ echo fail-$1; exit 42; }}
+python3() {{ if [[ "$2" == profile ]]; then echo baseline; elif [[ "$2" == user-baseline ]]; then cat >/dev/null; elif [[ "$2" == inspect-policy ]]; then echo '0 false false'; else echo unexpected-python; fi; }}
+iptables-save() {{ :; }}
+{recovery_body}
+recover_run
+'''
+        result = subprocess.run(["bash", "-c", command], capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("guard-failed", result.stdout)
+        self.assertNotIn("inventory-called", result.stdout)
+        self.assertNotIn("down-called", result.stdout)
+        self.assertNotIn("firewall-remove-called", result.stdout)
+        self.assertNotIn("recovery_completion_receipt", result.stdout)
+
+    def test_final_guard_drift_after_new_project_teardown_skips_receipt_and_keeps_diagnostics(self):
+        script = Path(__file__).with_name("run_native_host_validation.sh").read_text()
+        cleanup = script[script.index("cleanup() {"):script.index("handle_signal() {")]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runtime = root / "runtime"
+            runtime.mkdir()
+            v4 = root / "v4.before"
+            v6 = root / "v6.before"
+            v4.write_text("v4-snapshot\n")
+            v6.write_text("v6-snapshot\n")
+            (runtime / "evidence").write_text("preserve")
+            command = f'''set -Eeuo pipefail
+runtime_dir={shlex.quote(str(runtime))}
+recovery_dir=/nonexistent
+project=n8n-r7-host-000000000001 subnet=10.253.241.0/24
+baseline_evidence_only=false preflight_only=false recovery_mode=false
+resources_may_exist=1 project_created=1 policy_installed=0 recovery_completed=0
+state_was_published=false staging_dir= env_file= baseline_before={shlex.quote(str(v4))} baseline_v6_before={shlex.quote(str(v6))}
+expected_compose_version=x script_dir=/tmp guard_count=0
+verify_preserved_baseline() {{ guard_count=$((guard_count + 1)); echo guard-$guard_count; (( guard_count < 2 )); }}
+fail() {{ echo fail-$1; exit 42; }}
+down_project() {{ echo down-called; return 0; }}
+snapshot_without_owned_policy() {{ cat "$1" >"$2"; }}
+firewall_snapshots_equal() {{ cmp -s "$1" "$2"; }}
+iptables-save() {{ cat {shlex.quote(str(v4))}; }}
+ip6tables-save() {{ cat {shlex.quote(str(v6))}; }}
+python3() {{ echo receipt-called; }}
+rm() {{ echo diagnostics-remove-called; }}
+print_recovery_command() {{ echo recovery-command-called; }}
+{cleanup}
+cleanup
+'''
+            result = subprocess.run(["bash", "-c", command], capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("down-called", result.stdout)
+            self.assertIn("guard-2", result.stdout)
+            self.assertNotIn("receipt-called", result.stdout)
+            self.assertNotIn("diagnostics-remove-called", result.stdout)
+            self.assertTrue((runtime / "evidence").exists())
 
 
 if __name__ == "__main__":

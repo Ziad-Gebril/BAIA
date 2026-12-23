@@ -7,23 +7,40 @@ umask 077
 
 preflight_only=false
 baseline_evidence_only=false
+establish_baseline=false
 recovery_mode=false
 recovery_id=""
+late_attest_mode=false
+late_attest_check_only=false
+late_attestation_recorded=0
+establish_id=""
 if [[ "$#" -eq 1 && "$1" == "--preflight-only" ]]; then
   preflight_only=true
 elif [[ "$#" -eq 1 && "$1" == "--baseline-evidence-only" ]]; then
   baseline_evidence_only=true
+elif [[ "$#" -eq 2 && "$1" == "--establish-baseline" && "$2" =~ ^n8n-r7-host-[a-f0-9]{12}$ ]]; then
+  establish_baseline=true
+  baseline_evidence_only=true
+  establish_id="$2"
 elif [[ "$#" -eq 2 && "$1" == "--recover" && "$2" =~ ^n8n-r7-host-[a-f0-9]{12}$ ]]; then
   recovery_mode=true
   recovery_id="$2"
+elif [[ "$#" -eq 2 && ( "$1" == "--attest-late-check" || "$1" == "--attest-late" ) && "$2" =~ ^n8n-r7-host-[a-f0-9]{12}$ ]]; then
+  # Uses the recovery-mode identity checks; never deletes or changes resources.
+  recovery_mode=true
+  late_attest_mode=true
+  recovery_id="$2"
+  if [[ "$1" == "--attest-late-check" ]]; then
+    late_attest_check_only=true
+  fi
 elif [[ "$#" -ne 0 ]]; then
-  printf 'Usage: %s [--preflight-only | --baseline-evidence-only | --recover RUN_ID]\n' "$0" >&2
+  printf 'Usage: %s [--preflight-only | --baseline-evidence-only | --establish-baseline RUN_ID | --recover RUN_ID | --attest-late-check RUN_ID | --attest-late RUN_ID]\n' "$0" >&2
   exit 2
 fi
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 compose_file="$script_dir/compose.yaml"
-project="${recovery_id:-n8n-r7-host-$(python3 -c 'import secrets; print(secrets.token_hex(6))')}"
+project="${recovery_id:-${establish_id:-n8n-r7-host-$(python3 -c 'import secrets; print(secrets.token_hex(6))')}}"
 project_suffix="${project#n8n-r7-host-}"
 bridge="r7${project_suffix}"
 chain="BR7_${project_suffix^^}"
@@ -36,9 +53,9 @@ env_file=""
 docker_context=""
 docker_socket_path=""
 docker_socket_identity=""
-api_ip="10.253.240.10"
-n8n_ip="10.253.240.20"
-subnet="10.253.240.0/24"
+api_ip="10.253.242.10"
+n8n_ip="10.253.242.20"
+subnet="10.253.242.0/24"
 expected_engine_version="29.1.3"
 # Must be supplied by the owner after independently checking the target native host.
 expected_compose_version="${R7_VERIFIED_COMPOSE_VERSION:-}"
@@ -52,21 +69,32 @@ baseline_before="$recovery_dir/iptables.before"
 baseline_v6_before="$recovery_dir/ip6tables.before"
 recovery_completed=0
 baseline_evidence_complete=0
+ipam_failure_evidence_unavailable=0
+bridge_nf_call_iptables_path="/proc/sys/net/bridge/bridge-nf-call-iptables"
+in_normal_cleanup=0
 
 if [[ "$recovery_mode" == true ]]; then
   recovery_status="$(python3 "$script_dir/recovery_state.py" status "$recovery_dir" "$project")" || {
     printf 'CHECK recovery_manifest_validation FAIL\n' >&2
     exit 1
   }
-  if [[ "$recovery_status" == cleaned ]]; then
-    printf 'CHECK run_already_cleaned PASS\n'
-    exit 0
+  if [[ "$late_attest_mode" == true ]]; then
+    # Only a run blocked for exactly this reason is eligible.
+    if [[ "$recovery_status" != "blocked:exact_resource_attestation_missing" ]]; then
+      printf 'LATE_ATTESTATION_REFUSED run_id=%s status=%s action=none\n' "$project" "$recovery_status" >&2
+      exit 1
+    fi
+  else
+    if [[ "$recovery_status" == cleaned ]]; then
+      printf 'CHECK run_already_cleaned PASS\n'
+      exit 0
+    fi
+    if [[ "$recovery_status" == blocked:* ]]; then
+      printf 'RECOVERY_BLOCKED run_id=%s reason=%s action=none\n' "$project" "${recovery_status#blocked:}" >&2
+      exit 1
+    fi
+    [[ "$recovery_status" == active ]] || { printf 'CHECK recovery_state_status FAIL\n' >&2; exit 1; }
   fi
-  if [[ "$recovery_status" == blocked:* ]]; then
-    printf 'RECOVERY_BLOCKED run_id=%s reason=%s action=none\n' "$project" "${recovery_status#blocked:}" >&2
-    exit 1
-  fi
-  [[ "$recovery_status" == active ]] || { printf 'CHECK recovery_state_status FAIL\n' >&2; exit 1; }
   recovery_config="$(python3 "$script_dir/recovery_state.py" config "$recovery_dir" "$project")" || {
     printf 'CHECK recovery_manifest_validation FAIL\n' >&2
     exit 1
@@ -103,6 +131,7 @@ else
 fi
 baseline_compose="$runtime_dir/filter.compose"
 baseline_v6_compose="$runtime_dir/filter6.compose"
+docker_ipam_file="$runtime_dir/docker-ipam.json"
 user_baseline_file="$runtime_dir/docker-user.before"
 route_file="$runtime_dir/routes.json"
 link_file="$runtime_dir/links.json"
@@ -134,9 +163,85 @@ run_mutation() {
 
 compose_baseline_up() { compose --profile baseline up -d baseline-n8n baseline-api-egress-probe >/dev/null 2>&1; }
 compose_full_up() { compose --profile full up -d >/dev/null 2>&1; }
-compose_project_down() { compose down --remove-orphans >/dev/null 2>&1; }
+# Services are profile-gated; down must enable every profile used by up.
+compose_project_down() { compose --profile baseline --profile full down --remove-orphans >/dev/null 2>&1; }
 compose_auth_stop() { compose stop gateway-auth >/dev/null 2>&1; }
 compose_auth_start() { compose start gateway-auth >/dev/null 2>&1; }
+
+verify_preserved_baseline() {
+  python3 "$script_dir/baseline_guard.py" verify "$recovery_dir" >/dev/null 2>&1 \
+    || fail preserved_baseline_identity_drift
+}
+
+# Read-only gate. Same-bridge api->n8n packets only traverse host iptables and
+# host conntrack when br_netfilter is loaded with bridge-nf-call-iptables=1.
+# Without it the owned DOCKER-USER policy cannot match that traffic, so the run
+# must stop. This never loads modules or writes sysctls; that is an owner decision.
+assert_bridged_ipv4_netfilter() {
+  local value=""
+  [[ -e "$bridge_nf_call_iptables_path" ]] || fail bridge_netfilter_module_absent
+  read -r value <"$bridge_nf_call_iptables_path" 2>/dev/null || fail bridge_netfilter_state_unreadable
+  [[ "$value" == 1 ]] || fail bridge_nf_call_iptables_disabled
+}
+
+# Compares two iptables-save/ip6tables-save outputs after masking only the
+# generated timestamp comments and chain packet/byte counters (the same
+# normalizer recovery uses). Rule lines, chain names and policies stay exact.
+# Normalized copies are kept in runtime_dir as diagnostics.
+# Returns 0 when equal, 1 on drift, 2 when normalization or cmp itself failed.
+firewall_snapshots_equal() {
+  local expected="$1" actual="$2" tag="$3" status=0
+  local expected_norm="$runtime_dir/$tag.expected.normalized" actual_norm="$runtime_dir/$tag.actual.normalized"
+  normalize_firewall_snapshot_file "$expected" "$expected_norm" || return 2
+  normalize_firewall_snapshot_file "$actual" "$actual_norm" || return 2
+  cmp -s "$expected_norm" "$actual_norm" || status=$?
+  if [[ "$status" == 0 || "$status" == 1 ]]; then
+    return "$status"
+  fi
+  return 2
+}
+
+# Cleanup-path reporting for a nonzero firewall_snapshots_equal status.
+report_cleanup_firewall_compare_failure() {
+  local status="$1" drift_field="$2" tag="$3"
+  if [[ "$status" == 1 ]]; then
+    printf 'CLEANUP_FAILED project=%s %s\n' "$project" "$drift_field" >&2
+  else
+    printf 'CLEANUP_FAILED project=%s firewall_comparison_error=%s\n' "$project" "$tag" >&2
+  fi
+  print_recovery_command >&2 || true
+  exit 1
+}
+
+verify_candidate_ipam() {
+  docker --context "$docker_context" network ls -q >"$runtime_dir/ipam-network-ids.txt" 2>/dev/null \
+    || fail docker_ipam_inventory_unavailable
+  mapfile -t ipam_ids <"$runtime_dir/ipam-network-ids.txt"
+  if [[ "${#ipam_ids[@]}" -gt 0 ]]; then
+    docker --context "$docker_context" network inspect "${ipam_ids[@]}" >"$docker_ipam_file" 2>/dev/null \
+      || fail docker_ipam_inventory_unavailable
+  else
+    printf '[]\n' >"$docker_ipam_file"
+  fi
+  local ipam_category evidence_digest
+  ipam_category="$(python3 "$script_dir/host_firewall_checks.py" ipam-classify "$subnet" <"$docker_ipam_file")" \
+    || { ipam_failure_evidence_unavailable=1; fail ipam_validator_execution; }
+  case "$ipam_category" in
+    clear) return 0 ;;
+    overlap|invalid_inventory)
+      evidence_digest="$(sha256sum <"$docker_ipam_file")" \
+        || { ipam_failure_evidence_unavailable=1; fail ipam_evidence_digest; }
+      evidence_digest="${evidence_digest%% *}"
+      if ! python3 "$script_dir/recovery_state.py" failure-receipt "$recovery_dir" "$project" \
+        candidate_ipam "$ipam_category" "$evidence_digest" >/dev/null 2>&1; then
+        ipam_failure_evidence_unavailable=1
+        fail ipam_failure_receipt_write
+      fi
+      fail "proof_subnet_docker_ipam_${ipam_category}"
+      ;;
+    *) ipam_failure_evidence_unavailable=1; fail ipam_validator_output_invalid ;;
+  esac
+}
 
 record_resource_attestation() {
   local profile="$1"
@@ -288,6 +393,10 @@ compose_profile_start() {
       || fail host_route_table_recheck_unavailable
     python3 "$script_dir/host_firewall_checks.py" routes "$subnet" \
       <"$runtime_dir/routes.prebaseline.json" || fail proof_subnet_route_overlap_or_invalid
+    verify_candidate_ipam
+    if [[ "$establish_baseline" != true ]]; then
+      verify_preserved_baseline
+    fi
     resources_may_exist=1
     project_created=1
     run_mutation compose_baseline_up compose_baseline_up || fail baseline_profile_start
@@ -301,6 +410,14 @@ compose_profile_start() {
 
 fail() {
   printf 'CHECK %s FAIL\n' "$1" >&2
+  # A guard that fails inside normal-run cleanup exits the EXIT trap directly.
+  # Report what was left behind and where the evidence is before exiting.
+  if [[ "${in_normal_cleanup:-0}" == 1 ]]; then
+    in_normal_cleanup=0
+    printf 'CLEANUP_FAILED project=%s reason=%s policy_preserved=%s runtime_dir_preserved=true diagnostics=%s\n' \
+      "$project" "$1" "$policy_installed" "$runtime_dir" >&2
+    print_recovery_command >&2 || true
+  fi
   exit 1
 }
 
@@ -385,6 +502,9 @@ preflight() {
   fi
 
   iptables -S DOCKER-USER >/dev/null 2>&1 || fail ipv4_docker_user_chain_required
+  if [[ "$recovery_mode" != true && "$baseline_evidence_only" != true ]]; then
+    assert_bridged_ipv4_netfilter
+  fi
   if [[ "$recovery_mode" == true ]]; then
     python3 "$script_dir/host_firewall_checks.py" user-baseline <"$baseline_before" >"$user_baseline_file" \
       || fail recovery_user_baseline_invalid
@@ -434,9 +554,21 @@ PY
 }
 
 snapshot_without_owned_policy() {
-  local input="$1" output="$2"
+  local input="$1" output="$2" jump_arg
+  # The run tracks jump_installed as 1/0; the Python CLI requires true/false.
+  case "$jump_installed" in
+    1|true) jump_arg=true ;;
+    0|false) jump_arg=false ;;
+    *) return 1 ;;
+  esac
   python3 "$script_dir/host_firewall_checks.py" normalize-snapshot \
-    "$chain" "$bridge" "$api_ip" "$n8n_ip" "$owned_rule_count" "$jump_installed" \
+    "$chain" "$bridge" "$api_ip" "$n8n_ip" "$owned_rule_count" "$jump_arg" \
+    <"$input" >"$output"
+}
+
+normalize_firewall_snapshot_file() {
+  local input="$1" output="$2"
+  python3 "$script_dir/host_firewall_checks.py" normalize-firewall-snapshot \
     <"$input" >"$output"
 }
 
@@ -543,9 +675,15 @@ assert_firewall_unchanged() {
   local current="$runtime_dir/filter.current" normalized="$runtime_dir/filter.normalized"
   iptables-save -t filter >"$current" || fail ipv4_firewall_snapshot
   snapshot_without_owned_policy "$current" "$normalized" || fail ipv4_firewall_normalization
-  cmp -s "$baseline_compose" "$normalized" || fail unrelated_ipv4_firewall_changed
+  local compare_status=0
+  firewall_snapshots_equal "$baseline_compose" "$normalized" phase-v4 || compare_status=$?
+  [[ "$compare_status" != 1 ]] || fail unrelated_ipv4_firewall_changed
+  [[ "$compare_status" == 0 ]] || fail ipv4_firewall_comparison_error
   ip6tables-save -t filter >"$runtime_dir/filter6.current" || fail ipv6_firewall_snapshot
-  cmp -s "$baseline_v6_compose" "$runtime_dir/filter6.current" || fail unrelated_ipv6_firewall_changed
+  compare_status=0
+  firewall_snapshots_equal "$baseline_v6_compose" "$runtime_dir/filter6.current" phase-v6 || compare_status=$?
+  [[ "$compare_status" != 1 ]] || fail unrelated_ipv6_firewall_changed
+  [[ "$compare_status" == 0 ]] || fail ipv6_firewall_comparison_error
   printf 'CHECK unrelated_firewall_baseline_preserved PASS\n'
 }
 
@@ -559,17 +697,49 @@ baseline_direct_and_open_flow() {
   compose_profile_start baseline
   save_project_network
   record_resource_attestation baseline
+  assert_bridged_ipv4_netfilter
   compose exec -T baseline-api-egress-probe python /app/firewall_probe.py health >/dev/null || fail baseline_direct_path
   compose exec -d -T baseline-api-egress-probe python /app/firewall_probe.py open-flow >/dev/null 2>&1 || fail baseline_open_flow_start
-  local established=0 attempt
-  for attempt in {1..8}; do
-    if conntrack -L -p tcp 2>/dev/null | grep -F "src=$api_ip dst=$n8n_ip" | grep -F 'dport=5678' | grep -Fq '[ASSURED]'; then
-      established=1
-      break
+  local conntrack_ok=0 tuple_seen=0 established_seen=0 assured=0
+  local conntrack_output tuple_output established_output attempt
+  local conntrack_evidence="$runtime_dir/conntrack-proof-ips.txt"
+  # Pin the proof to the open-flow connection itself. firewall_probe.py open-flow
+  # binds source port 8080; the earlier health request uses an ephemeral port and
+  # leaves an ASSURED TIME_WAIT entry that must not satisfy this check.
+  local open_flow_tuple="src=$api_ip dst=$n8n_ip sport=8080 dport=5678 "
+  : >"$conntrack_evidence"
+  for attempt in {1..20}; do
+    if conntrack_output="$(conntrack -L -p tcp 2>"$runtime_dir/conntrack-query.stderr")"; then
+      conntrack_ok=1
+      # Keep only entries originating from this run's two proof IPs (trailing
+      # space prevents prefix matches such as .10 vs .100); no unrelated flows.
+      printf '# attempt %s\n' "$attempt" >>"$conntrack_evidence"
+      grep -F -e "src=$api_ip " -e "src=$n8n_ip " <<<"$conntrack_output" \
+        >>"$conntrack_evidence" || true
+      # Here-strings, not pipes: with pipefail an early-exiting grep can SIGPIPE
+      # the writer and turn a real match into a false negative.
+      tuple_output="$(grep -F "$open_flow_tuple" <<<"$conntrack_output" || true)"
+      if [[ -n "$tuple_output" ]]; then
+        tuple_seen=1
+        # ESTABLISHED and [ASSURED] must hold on the same open-flow entry.
+        established_output="$(grep -E '(^|[[:space:]])ESTABLISHED([[:space:]]|$)' <<<"$tuple_output" || true)"
+        if [[ -n "$established_output" ]]; then
+          established_seen=1
+          if grep -Fq '[ASSURED]' <<<"$established_output"; then
+            assured=1
+            break
+          fi
+        fi
+      fi
+    else
+      conntrack_ok=0
     fi
     sleep 1
   done
-  [[ "$established" == 1 ]] || fail baseline_established_flow_unverified
+  [[ "$conntrack_ok" == 1 ]] || fail baseline_conntrack_query_failed
+  [[ "$tuple_seen" == 1 ]] || fail baseline_conntrack_tuple_missing
+  [[ "$established_seen" == 1 ]] || fail baseline_conntrack_not_established
+  [[ "$assured" == 1 ]] || fail baseline_conntrack_not_assured
   printf 'CHECK baseline_direct_and_established_flow PASS\n'
   capture_firewall_policy_baseline
 }
@@ -611,6 +781,7 @@ exercise_policy() {
 }
 
 start_full_profile() {
+  verify_preserved_baseline
   down_project compose_down_before_full baseline || fail baseline_project_cleanup
   resources_may_exist=1
   project_created=1
@@ -630,6 +801,7 @@ start_full_profile() {
 }
 
 recreate_network_and_recheck() {
+  verify_preserved_baseline
   down_project compose_down_before_recreate full || fail first_full_project_cleanup
   resources_may_exist=1
   project_created=1
@@ -647,9 +819,11 @@ recreate_network_and_recheck() {
 }
 
 cleanup_owned_policy() {
+  verify_preserved_baseline
   if [[ "$jump_installed" == 1 ]]; then
     verify_owned_chain_count "$owned_rule_count" || return 1
     verify_user_jump || return 1
+    verify_preserved_baseline || return 1
     checkpoint_operation firewall_jump_delete intent || return 1
     iptables -D DOCKER-USER -i "$bridge" -j "$chain" || return 1
     jump_installed=0
@@ -661,6 +835,7 @@ cleanup_owned_policy() {
   if [[ "$chain_created" == 1 ]]; then
     local remaining="$owned_rule_count"
     while (( remaining > 0 )); do
+      verify_preserved_baseline || return 1
       verify_owned_chain_count "$remaining" || return 1
       checkpoint_operation "firewall_delete_rule_$remaining" intent || return 1
       case "$remaining" in
@@ -676,6 +851,7 @@ cleanup_owned_policy() {
       checkpoint_operation "firewall_delete_rule_$((remaining + 1))" complete || return 1
     done
     verify_owned_chain_count 0 || return 1
+    verify_preserved_baseline || return 1
     checkpoint_operation firewall_chain_delete intent || return 1
     iptables -X "$chain" || return 1
     chain_created=0
@@ -734,7 +910,15 @@ recover_run() {
   if [[ "$jump_installed" == true ]]; then
     policy_installed=1
   fi
+  # inspect-policy reports true/false; everything downstream (cleanup_owned_policy,
+  # the policy-removal condition below) tracks the jump as 1/0.
+  if [[ "$jump_installed" == true ]]; then
+    jump_installed=1
+  else
+    jump_installed=0
+  fi
 
+  verify_preserved_baseline
   capture_project_inventory false
   if [[ -s "$runtime_dir/project-network-names.txt" ]]; then
     python3 "$script_dir/host_firewall_checks.py" recovery-routes "$subnet" "$bridge" <"$route_file" \
@@ -746,6 +930,7 @@ recover_run() {
   checkpoint_operation recovery_compose_down intent || fail recovery_checkpoint_compose_down
   if [[ -s "$runtime_dir/project-container-ids.txt" || -s "$runtime_dir/project-network-names.txt" ]]; then
     verify_resource_attestation "$inventory_profile"
+    verify_preserved_baseline
     resources_may_exist=1
     compose_project_down || fail recovery_scoped_compose_down
     capture_project_inventory true
@@ -753,20 +938,33 @@ recover_run() {
   checkpoint_operation recovery_compose_down complete || fail recovery_checkpoint_compose_down_complete
 
   local current_v4="$runtime_dir/recovery-after-compose.v4" normalized_v4="$runtime_dir/recovery-normalized.v4"
-  local current_v6="$runtime_dir/recovery-after-compose.v6"
+  local current_v6="$runtime_dir/recovery-after-compose.v6" normalized_v6="$runtime_dir/recovery-normalized.v6"
+  local normalized_baseline_v4="$runtime_dir/recovery-baseline-normalized.v4"
+  local normalized_baseline_v6="$runtime_dir/recovery-baseline-normalized.v6"
   iptables-save >"$current_v4" || fail recovery_ipv4_snapshot
   snapshot_without_owned_policy "$current_v4" "$normalized_v4" || fail recovery_owned_snapshot_ambiguous
+  normalize_firewall_snapshot_file "$normalized_v4" "$normalized_v4.normalized" || fail recovery_ipv4_normalization
+  normalize_firewall_snapshot_file "$baseline_before" "$normalized_baseline_v4" || fail recovery_ipv4_baseline_normalization
   ip6tables-save >"$current_v6" || fail recovery_ipv6_snapshot
-  cmp -s "$baseline_before" "$normalized_v4" || fail recovery_ipv4_baseline_drift
-  cmp -s "$baseline_v6_before" "$current_v6" || fail recovery_ipv6_baseline_drift
+  normalize_firewall_snapshot_file "$current_v6" "$normalized_v6" || fail recovery_ipv6_normalization
+  normalize_firewall_snapshot_file "$baseline_v6_before" "$normalized_baseline_v6" || fail recovery_ipv6_baseline_normalization
+  cmp -s "$normalized_baseline_v4" "$normalized_v4.normalized" || fail recovery_ipv4_baseline_drift
+  cmp -s "$normalized_baseline_v6" "$normalized_v6" || fail recovery_ipv6_baseline_drift
 
   if [[ "$chain_created" == 1 || "$jump_installed" == 1 ]]; then
     cleanup_owned_policy || fail recovery_owned_policy_removal
   fi
   iptables-save >"$runtime_dir/recovery-after-policy.v4" || fail recovery_final_ipv4_snapshot
   ip6tables-save >"$runtime_dir/recovery-after-policy.v6" || fail recovery_final_ipv6_snapshot
-  cmp -s "$baseline_before" "$runtime_dir/recovery-after-policy.v4" || fail recovery_final_ipv4_drift
-  cmp -s "$baseline_v6_before" "$runtime_dir/recovery-after-policy.v6" || fail recovery_final_ipv6_drift
+  normalize_firewall_snapshot_file "$runtime_dir/recovery-after-policy.v4" "$runtime_dir/recovery-after-policy.normalized.v4" \
+    || fail recovery_final_ipv4_normalization
+  normalize_firewall_snapshot_file "$baseline_before" "$normalized_baseline_v4" || fail recovery_final_ipv4_baseline_normalization
+  normalize_firewall_snapshot_file "$runtime_dir/recovery-after-policy.v6" "$runtime_dir/recovery-after-policy.normalized.v6" \
+    || fail recovery_final_ipv6_normalization
+  normalize_firewall_snapshot_file "$baseline_v6_before" "$normalized_baseline_v6" || fail recovery_final_ipv6_baseline_normalization
+  cmp -s "$normalized_baseline_v4" "$runtime_dir/recovery-after-policy.normalized.v4" || fail recovery_final_ipv4_drift
+  cmp -s "$normalized_baseline_v6" "$runtime_dir/recovery-after-policy.normalized.v6" || fail recovery_final_ipv6_drift
+  verify_preserved_baseline
   python3 "$script_dir/recovery_state.py" complete "$recovery_dir" "$project" || fail recovery_completion_receipt
   recovery_completed=1
   resources_may_exist=0
@@ -775,6 +973,13 @@ recover_run() {
   chain_created=0
   jump_installed=0
   printf 'CHECK run_owned_recovery_complete PASS\n'
+  local late_outcome
+  late_outcome="$(python3 "$script_dir/recovery_state.py" late-attestation-outcome "$recovery_dir" "$project" 2>/dev/null)" \
+    || late_outcome="unreadable"
+  if [[ "$late_outcome" != none ]]; then
+    # Cleanup succeeded; the run's validation result is unchanged.
+    printf 'RECOVERY_NOTE run_id=%s cleanup=complete %s\n' "$project" "$late_outcome"
+  fi
 }
 
 assert_policy_present() {
@@ -784,9 +989,67 @@ assert_policy_present() {
   printf 'CHECK startup_gate_policy_present PASS\n'
 }
 
+late_attest_run() {
+  local profile policy_state created_file late_mode
+  profile="$(python3 "$script_dir/recovery_state.py" profile "$recovery_dir" "$project")" \
+    || fail late_attestation_profile_unavailable
+  [[ "$profile" == full ]] || fail late_attestation_profile_not_full
+  inventory_profile=full
+
+  # 1. Owned firewall state: exactly this run's 5-rule chain and its single
+  #    DOCKER-USER jump, with DOCKER-USER otherwise equal to the pre-run baseline.
+  iptables-save >"$runtime_dir/late-attest-policy.v4" || fail late_attestation_firewall_snapshot
+  policy_state="$(python3 "$script_dir/host_firewall_checks.py" inspect-policy \
+    "$chain" "$bridge" "$api_ip" "$n8n_ip" "$baseline_before" <"$runtime_dir/late-attest-policy.v4")" \
+    || fail late_attestation_owned_policy_ambiguous
+  [[ "$policy_state" == "5 true true" ]] || fail late_attestation_owned_policy_incomplete
+
+  # 2. The preserved baseline project is untouched.
+  verify_preserved_baseline
+
+  # 3. Exact live inventory: every container/network labelled for this project or
+  #    named after it, the complete full topology, n8n bridge name and subnet.
+  capture_project_inventory false full true
+
+  # 4. Creation times of exactly those resources, for the startup-window check.
+  created_file="$runtime_dir/late-attest-created.txt"
+  : >"$created_file"
+  mapfile -t late_container_ids <"$runtime_dir/project-container-ids.txt"
+  mapfile -t late_network_names <"$runtime_dir/project-network-names.txt"
+  [[ "${#late_container_ids[@]}" -gt 0 && "${#late_network_names[@]}" -gt 0 ]] || fail late_attestation_inventory_empty
+  docker --context "$docker_context" inspect --format 'container|{{.Id}}|{{json .Created}}' \
+    "${late_container_ids[@]}" >>"$created_file" 2>/dev/null || fail late_attestation_container_times_unavailable
+  docker --context "$docker_context" network inspect --format 'network|{{.Id}}|{{json .Created}}' \
+    "${late_network_names[@]}" >>"$created_file" 2>/dev/null || fail late_attestation_network_times_unavailable
+
+  # 5. Manifest lifecycle, identity, startup window and attestation build.
+  late_mode=late-attest
+  [[ "$late_attest_check_only" == true ]] && late_mode=late-attest-check
+  python3 "$script_dir/recovery_state.py" "$late_mode" "$recovery_dir" "$project" full \
+    "$runtime_dir/project-containers.tsv" "$runtime_dir/project-networks.json" "$bridge" "$subnet" \
+    "$created_file" "$policy_state" || fail late_attestation_refused
+
+  if [[ "$late_attest_check_only" == true ]]; then
+    late_attestation_recorded=1
+    printf 'CHECK late_attestation_eligible PASS run_id=%s containers=%s networks=%s owned_policy=complete nothing_written=true nothing_deleted=true\n' \
+      "$project" "${#late_container_ids[@]}" "${#late_network_names[@]}"
+    return 0
+  fi
+
+  # 6. Independent confirmation: recovery now accepts the run, and the stored
+  #    attestation equals a fresh inventory.
+  [[ "$(python3 "$script_dir/recovery_state.py" status "$recovery_dir" "$project")" == active ]] \
+    || fail late_attestation_status_not_active
+  capture_project_inventory false full true
+  verify_resource_attestation full
+  late_attestation_recorded=1
+  printf 'CHECK late_attestation_recorded PASS run_id=%s validation_outcome=failed failed_check=exact_resource_attestation_record attestation_timing=late nothing_deleted=true\n' "$project"
+  print_recovery_command
+}
+
 cleanup() {
   local status=$?
-  local state_was_published=false
+  local state_was_published=false compare_status=0
   trap - EXIT
   if [[ "$baseline_evidence_only" == true ]]; then
     if [[ "$status" -eq 0 && "$baseline_evidence_complete" == 1 ]]; then
@@ -812,6 +1075,15 @@ cleanup() {
     fi
     exit "$status"
   fi
+  if [[ "${late_attest_mode:-false}" == true ]]; then
+    # These modes never create, stop or delete anything; there is nothing to clean.
+    if [[ "$status" -eq 0 && "${late_attestation_recorded:-0}" == 1 ]]; then
+      rm -rf -- "$runtime_dir"
+    else
+      printf 'LATE_ATTESTATION_NOT_RECORDED run_id=%s nothing_deleted=true diagnostics=%s\n' "$project" "$runtime_dir" >&2
+    fi
+    exit "$status"
+  fi
   if [[ "$recovery_mode" == true ]]; then
     if [[ "$recovery_completed" == 1 ]]; then
       rm -rf -- "$runtime_dir"
@@ -822,7 +1094,17 @@ cleanup() {
     exit 1
   fi
   [[ -f "$recovery_dir/manifest.json" ]] && state_was_published=true
+  in_normal_cleanup=1
+  if [[ "${ipam_failure_evidence_unavailable:-0}" == 1 ]]; then
+    if ! rm -f -- "$env_file"; then
+      printf 'CLEANUP_FAILED test_env_removal=true recovery_state_preserved=true diagnostics_preserved=true\n' >&2
+      exit 1
+    fi
+    printf 'RECOVERY_INCOMPLETE state_preserved=true diagnostics_preserved=true test_env_removed=true\n' >&2
+    exit "$status"
+  fi
   if [[ "$resources_may_exist" == 1 ]]; then
+    verify_preserved_baseline
     if ! down_project compose_cleanup; then
       printf 'CLEANUP_FAILED project=%s policy_preserved=%s runtime_dir_preserved=true\n' "$project" "$policy_installed" >&2
       print_recovery_command >&2 || true
@@ -840,17 +1122,33 @@ cleanup() {
     iptables-save >"$current" || { printf 'CLEANUP_FAILED project=%s firewall_snapshot=true\n' "$project" >&2; print_recovery_command >&2 || true; exit 1; }
     snapshot_without_owned_policy "$current" "$normalized" || { printf 'CLEANUP_FAILED project=%s firewall_compare=true\n' "$project" >&2; print_recovery_command >&2 || true; exit 1; }
     ip6tables-save >"$current6" || { print_recovery_command >&2 || true; exit 1; }
-    cmp -s "$baseline_before" "$normalized" || { printf 'CLEANUP_FAILED project=%s unrelated_ipv4_firewall_changed=true\n' "$project" >&2; print_recovery_command >&2 || true; exit 1; }
-    cmp -s "$baseline_v6_before" "$current6" || { printf 'CLEANUP_FAILED project=%s unrelated_ipv6_firewall_changed=true\n' "$project" >&2; print_recovery_command >&2 || true; exit 1; }
+    compare_status=0
+    firewall_snapshots_equal "$baseline_before" "$normalized" final-v4 || compare_status=$?
+    [[ "$compare_status" == 0 ]] \
+      || report_cleanup_firewall_compare_failure "$compare_status" unrelated_ipv4_firewall_changed=true final-v4
+    compare_status=0
+    firewall_snapshots_equal "$baseline_v6_before" "$current6" final-v6 || compare_status=$?
+    [[ "$compare_status" == 0 ]] \
+      || report_cleanup_firewall_compare_failure "$compare_status" unrelated_ipv6_firewall_changed=true final-v6
   fi
   if [[ "$policy_installed" == 1 ]]; then
+    verify_preserved_baseline
     cleanup_owned_policy || { printf 'CLEANUP_FAILED project=%s owned_rule_removal=true\n' "$project" >&2; print_recovery_command >&2 || true; exit 1; }
   fi
   if [[ "$project_created" == 1 ]]; then
     iptables-save >"$runtime_dir/filter.after-cleanup" || { print_recovery_command >&2 || true; exit 1; }
     ip6tables-save >"$runtime_dir/filter6.after-cleanup" || { print_recovery_command >&2 || true; exit 1; }
-    cmp -s "$baseline_before" "$runtime_dir/filter.after-cleanup" || { printf 'CLEANUP_FAILED project=%s ipv4_baseline_restore=false\n' "$project" >&2; print_recovery_command >&2 || true; exit 1; }
-    cmp -s "$baseline_v6_before" "$runtime_dir/filter6.after-cleanup" || { printf 'CLEANUP_FAILED project=%s ipv6_baseline_restore=false\n' "$project" >&2; print_recovery_command >&2 || true; exit 1; }
+    compare_status=0
+    firewall_snapshots_equal "$baseline_before" "$runtime_dir/filter.after-cleanup" restore-v4 || compare_status=$?
+    [[ "$compare_status" == 0 ]] \
+      || report_cleanup_firewall_compare_failure "$compare_status" ipv4_baseline_restore=false restore-v4
+    compare_status=0
+    firewall_snapshots_equal "$baseline_v6_before" "$runtime_dir/filter6.after-cleanup" restore-v6 || compare_status=$?
+    [[ "$compare_status" == 0 ]] \
+      || report_cleanup_firewall_compare_failure "$compare_status" ipv6_baseline_restore=false restore-v6
+  fi
+  if [[ "$project_created" == 1 || "$policy_installed" == 1 ]]; then
+    verify_preserved_baseline
   fi
   if [[ -f "$recovery_dir/manifest.json" ]]; then
     python3 "$script_dir/recovery_state.py" complete "$recovery_dir" "$project" \
@@ -863,13 +1161,19 @@ cleanup() {
       rmdir "$staging_dir" 2>/dev/null || true
     fi
   fi
-  rm -rf -- "$runtime_dir"
   if [[ "$project_created" == 1 || "$policy_installed" == 1 ]]; then
     printf 'CHECK exact_project_and_firewall_cleanup PASS\n'
   elif [[ "$state_was_published" == true ]]; then
     printf 'CHECK run_state_cleanup PASS\n'
   else
     printf 'CHECK pre_mutation_cleanup PASS\n'
+  fi
+  if [[ "$status" -eq 0 ]]; then
+    rm -rf -- "$runtime_dir"
+  else
+    # The run itself failed even though cleanup succeeded: keep the root-only
+    # diagnostics (conntrack evidence, firewall snapshots) for review.
+    printf 'DIAGNOSTICS_PRESERVED run_id=%s path=%s\n' "$project" "$runtime_dir" >&2
   fi
   exit "$status"
 }
@@ -898,7 +1202,21 @@ fi
 
 if [[ "$baseline_evidence_only" == true ]]; then
   initialize_run_state
+  if [[ "$establish_baseline" == true ]]; then
+    baseline_evidence_only_run
+    python3 "$script_dir/baseline_guard.py" activate "$project" "$recovery_root" \
+      || fail new_baseline_generation_activation
+    printf 'CHECK new_baseline_generation_pinned PASS run_id=%s historical_evidence_preserved=true resources_preserved=true cleanup_authorized=false\n' "$project"
+    exit 0
+  fi
+  python3 "$script_dir/baseline_guard.py" seal "$recovery_dir" >/dev/null 2>&1 \
+    || fail preserved_baseline_snapshot_creation
   baseline_evidence_only_run
+  exit 0
+fi
+
+if [[ "$late_attest_mode" == true ]]; then
+  late_attest_run
   exit 0
 fi
 
@@ -908,6 +1226,8 @@ if [[ "$recovery_mode" == true ]]; then
 fi
 
 initialize_run_state
+python3 "$script_dir/baseline_guard.py" seal "$recovery_dir" >/dev/null 2>&1 \
+  || fail preserved_baseline_snapshot_creation
 
 baseline_direct_and_open_flow
 exercise_policy

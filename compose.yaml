@@ -205,6 +205,7 @@ services:
       - gateway_auth
       - api_gateway
       - w1_gateway
+      - gateway_ingress
 
   api-egress:
     image: nginx:1.26.3-alpine
@@ -267,6 +268,7 @@ services:
       start_period: 3s
     networks:
       - n8n_admin
+      - n8n_admin_ingress
 
 volumes:
   postgres_data:
@@ -292,5 +294,13 @@ networks:
     internal: true
   n8n_admin:
     internal: true
+  gateway_ingress:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"
+  n8n_admin_ingress:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"
   w1_gateway:
     internal: true

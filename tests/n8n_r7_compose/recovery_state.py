@@ -12,6 +12,7 @@ import shlex
 import stat
 import sys
 import tempfile
+import calendar
 import time
 
 import host_firewall_checks
@@ -23,10 +24,16 @@ V6_NAME = "ip6tables.before"
 ENV_NAME = "test.env"
 CONTAINERS_NAME = "containers.before"
 NETWORKS_NAME = "networks.before"
+FAILURE_NAME = "failure.json"
+LATE_ATTESTATION_NAME = "late-attestation.json"
 ENGINE_VERSION = "29.1.3"
+FAILURE_STAGES = {"candidate_ipam"}
+FAILURE_CATEGORIES = {"overlap", "invalid_inventory"}
 PINNED_NETWORK_TOPOLOGIES = (
     ("172.30.240.10", "172.30.240.20", "172.30.240.0/24"),
     ("10.253.240.10", "10.253.240.20", "10.253.240.0/24"),
+    ("10.253.241.10", "10.253.241.20", "10.253.241.0/24"),
+    ("10.253.242.10", "10.253.242.20", "10.253.242.0/24"),
 )
 
 
@@ -72,6 +79,31 @@ def atomic_write(path: Path, data: bytes, mode: int = 0o600) -> None:
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temp_path, path)
+        _fsync_dir(path.parent)
+    except BaseException:
+        try:
+            os.close(descriptor)
+        except OSError:
+            pass
+        try:
+            temp_path.unlink()
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def atomic_create(path: Path, data: bytes, mode: int = 0o600) -> None:
+    """Atomically create a protected file without replacing existing state."""
+    descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    temp_path = Path(temporary)
+    try:
+        os.fchmod(descriptor, mode)
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.link(temp_path, path, follow_symlinks=False)
+        temp_path.unlink()
         _fsync_dir(path.parent)
     except BaseException:
         try:
@@ -334,8 +366,59 @@ def checkpoint(run_dir: Path, run_id: str, operation: str, phase: str, expected_
     atomic_write(run_dir / MANIFEST_NAME, (json.dumps(manifest, sort_keys=True) + "\n").encode(), 0o600)
 
 
+def record_failure_receipt(
+    run_dir: Path, run_id: str, stage: str, category: str, evidence_sha256: str,
+    expected_uid: int = 0, require_root: bool = True,
+) -> None:
+    if require_root and (os.geteuid() != 0 or expected_uid != 0):
+        raise ValueError("failure receipt requires root ownership")
+    if stage not in FAILURE_STAGES or category not in FAILURE_CATEGORIES:
+        raise ValueError("failure receipt category is invalid")
+    if not isinstance(evidence_sha256, str) or not re.fullmatch(r"[a-f0-9]{64}", evidence_sha256):
+        raise ValueError("failure receipt digest is invalid")
+    load_manifest(run_dir, run_id, expected_uid)
+    receipt = {
+        "schema": 1,
+        "run_id": run_id,
+        "stage": stage,
+        "category": category,
+        "evidence_sha256": evidence_sha256,
+    }
+    atomic_create(run_dir / FAILURE_NAME, (json.dumps(receipt, sort_keys=True) + "\n").encode(), 0o600)
+
+
+def load_failure_receipt(run_dir: Path, run_id: str, expected_uid: int = 0) -> dict:
+    if not RUN_ID_RE.fullmatch(run_id) or run_dir.name != run_id:
+        raise ValueError("failure receipt run identifier is invalid")
+    directory_stat = run_dir.stat(follow_symlinks=False)
+    if not stat.S_ISDIR(directory_stat.st_mode) or directory_stat.st_uid != expected_uid or stat.S_IMODE(directory_stat.st_mode) != 0o700:
+        raise ValueError("failure receipt directory ownership or mode is unsafe")
+    path = run_dir / FAILURE_NAME
+    _secure_file(path, expected_uid)
+    receipt = json.loads(path.read_text())
+    expected = {"schema", "run_id", "stage", "category", "evidence_sha256"}
+    if (
+        not isinstance(receipt, dict)
+        or set(receipt) != expected
+        or type(receipt.get("schema")) is not int
+        or receipt.get("schema") != 1
+        or receipt.get("run_id") != run_id
+        or not isinstance(receipt.get("stage"), str)
+        or receipt.get("stage") not in FAILURE_STAGES
+        or not isinstance(receipt.get("category"), str)
+        or receipt.get("category") not in FAILURE_CATEGORIES
+        or not isinstance(receipt.get("evidence_sha256"), str)
+        or not re.fullmatch(r"[a-f0-9]{64}", receipt["evidence_sha256"])
+    ):
+        raise ValueError("failure receipt is invalid")
+    return receipt
+
+
 def complete_run(run_dir: Path, run_id: str, expected_uid: int = 0) -> None:
     manifest = load_manifest(run_dir, run_id, expected_uid)
+    failure_path = run_dir / FAILURE_NAME
+    if failure_path.exists() or failure_path.is_symlink():
+        load_failure_receipt(run_dir, run_id, expected_uid)
     receipt = {
         "schema": 1,
         "run_id": run_id,
@@ -352,12 +435,13 @@ def complete_run(run_dir: Path, run_id: str, expected_uid: int = 0) -> None:
     _fsync_dir(run_dir)
 
 
-def finalize_receipt(run_dir: Path, run_id: str, expected_uid: int = 0) -> bool:
+def validate_completion_receipt(run_dir: Path, run_id: str, expected_uid: int = 0) -> dict | None:
+    """Validate a completion receipt and its retained inventory without changing files."""
     if not RUN_ID_RE.fullmatch(run_id) or run_dir.name != run_id:
         raise ValueError("completion receipt run identifier is invalid")
     receipt_path = run_dir / "completion.json"
     if not receipt_path.exists():
-        return False
+        return None
     metadata = run_dir.stat(follow_symlinks=False)
     if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != expected_uid or stat.S_IMODE(metadata.st_mode) != 0o700:
         raise ValueError("completion directory ownership or mode is unsafe")
@@ -369,26 +453,42 @@ def finalize_receipt(run_dir: Path, run_id: str, expected_uid: int = 0) -> bool:
     receipt = json.loads(receipt_path.read_text())
     expected = {"schema", "run_id", "status", "completed_ns", "engine_version", "compose_version", "docker_inventory", "resource_attestations"}
     if (
-        set(receipt) != expected
+        not isinstance(receipt, dict)
+        or set(receipt) != expected
+        or type(receipt.get("schema")) is not int
         or receipt.get("schema") != 1
         or receipt.get("run_id") != run_id
         or receipt.get("status") != "cleaned"
-        or not isinstance(receipt.get("completed_ns"), int)
+        or type(receipt.get("completed_ns")) is not int
+        or receipt.get("completed_ns") <= 0
     ):
         raise ValueError("completion receipt is invalid")
     docker_inventory = receipt.get("docker_inventory")
     if not isinstance(docker_inventory, dict) or set(docker_inventory) != {CONTAINERS_NAME, NETWORKS_NAME}:
         raise ValueError("completion Docker inventory metadata is invalid")
     for name, inventory_metadata in docker_inventory.items():
-        if not isinstance(inventory_metadata, dict) or set(inventory_metadata) != {"sha256"}:
+        if (not isinstance(inventory_metadata, dict) or set(inventory_metadata) != {"sha256"}
+                or not isinstance(inventory_metadata.get("sha256"), str)
+                or not re.fullmatch(r"[a-f0-9]{64}", inventory_metadata["sha256"])):
             raise ValueError("completion Docker inventory digest is invalid")
         inventory_path = run_dir / name
         _secure_file(inventory_path, expected_uid)
-        if _sha256(inventory_path) != inventory_metadata.get("sha256"):
+        if _sha256(inventory_path) != inventory_metadata["sha256"]:
             raise ValueError("completion Docker inventory digest mismatch")
     attestations = receipt.get("resource_attestations")
     if not isinstance(attestations, dict) or set(attestations) - {"baseline", "full"}:
         raise ValueError("completion resource attestation is invalid")
+    for name in (MANIFEST_NAME, ENV_NAME, V4_NAME, V6_NAME):
+        path = run_dir / name
+        if path.exists():
+            _secure_file(path, expected_uid)
+    return receipt
+
+
+def finalize_receipt(run_dir: Path, run_id: str, expected_uid: int = 0) -> bool:
+    receipt = validate_completion_receipt(run_dir, run_id, expected_uid)
+    if receipt is None:
+        return False
     for name in (MANIFEST_NAME, ENV_NAME, V4_NAME, V6_NAME):
         path = run_dir / name
         if path.exists():
@@ -502,10 +602,12 @@ PROFILE_SERVICES = {
     },
     "full": {
         "n8n": {"gateway_n8n", "n8n_egress"},
-        "api": {"n8n_egress", "api_egress", "w1_gateway"},
+        # Must mirror compose.yaml exactly (enforced by test_full_profile_services_match_compose_yaml):
+        # api sits only behind api-egress; api-egress is the n8n_egress member at the pinned api_ip.
+        "api": {"api_egress"},
         "gateway-auth": {"gateway_auth"},
         "gateway": {"gateway_n8n", "gateway_auth", "gateway_client", "w1_gateway"},
-        "api-egress": {"api_egress"},
+        "api-egress": {"n8n_egress", "api_egress", "w1_gateway"},
         "test-driver": {"gateway_client", "n8n_egress", "api_egress"},
         "same-bridge-control": {"n8n_egress"},
     },
@@ -735,6 +837,168 @@ def verify_resource_attestation(
         raise ValueError("exact resource attestation does not match current inventory")
 
 
+# --- Late attestation ------------------------------------------------------
+# A run whose full-profile attestation could not be recorded (the original
+# PROFILE_SERVICES table had api/api-egress swapped) is left blocked: recovery
+# refuses to remove resources it never attested. This records that attestation
+# after the fact, only when the live resources provably are the ones this run
+# created, and always alongside a durable record that the validation FAILED.
+# It never deletes, stops or changes any Docker resource or firewall rule.
+
+LATE_ATTESTATION_FAILED_CHECK = "exact_resource_attestation_record"
+LATE_ATTESTATION_CLEANUP_CHECK = "exact_resource_attestation_mismatch"
+LATE_ATTESTATION_POLICY_STATE = "5 true true"
+# Any of these after compose_full_up means the run kept mutating resources, so
+# the live state would no longer be the state compose_full_up produced.
+LATE_ATTESTATION_FORBIDDEN_OPERATIONS = re.compile(
+    r"^(gateway_auth_stop|gateway_auth_start|compose_down_before_recreate|compose_cleanup|"
+    r"recovery_compose_down|firewall_jump_delete|firewall_delete_rule_[0-9]+|firewall_chain_delete)$"
+)
+_DOCKER_CREATED_RE = re.compile(
+    r'^"?([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})'
+    r'(?:\.([0-9]{1,9}))?(Z|[+-][0-9]{2}:[0-9]{2})"?$'
+)
+
+
+def parse_docker_created_ns(value: str) -> int:
+    match = _DOCKER_CREATED_RE.fullmatch(value.strip())
+    if match is None:
+        raise ValueError("Docker creation timestamp is malformed")
+    year, month, day, hour, minute, second, fraction, zone = match.groups()
+    seconds = calendar.timegm((int(year), int(month), int(day), int(hour), int(minute), int(second), 0, 0, 0))
+    if zone != "Z":
+        sign = 1 if zone[0] == "+" else -1
+        seconds -= sign * (int(zone[1:3]) * 3600 + int(zone[4:6]) * 60)
+    return seconds * 1_000_000_000 + int((fraction or "0").ljust(9, "0"))
+
+
+def parse_created_inventory(text: str) -> dict[tuple[str, str], int]:
+    created: dict[tuple[str, str], int] = {}
+    for line in text.splitlines():
+        fields = line.split("|", 2)
+        if len(fields) != 3 or fields[0] not in {"container", "network"} or not fields[1]:
+            raise ValueError("creation-time record is malformed")
+        key = (fields[0], fields[1])
+        if key in created:
+            raise ValueError("creation-time record is duplicated")
+        created[key] = parse_docker_created_ns(fields[2])
+    return created
+
+
+def _attestation_sha256(attestation: dict) -> str:
+    return hashlib.sha256(json.dumps(attestation, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def plan_late_attestation(
+    run_dir: Path, run_id: str, profile: str, containers: list[dict], networks: list[dict],
+    bridge: str, subnet: str, created_text: str, policy_state: str, expected_uid: int = 0,
+) -> tuple[dict, dict, dict]:
+    """Run every check and return (manifest, attestation, late_record) without writing."""
+    if profile != "full":
+        raise ValueError("late attestation is limited to the full profile")
+    if policy_state.strip() != LATE_ATTESTATION_POLICY_STATE:
+        raise ValueError("owned policy is not the complete run-owned chain and jump")
+    if (run_dir / "completion.json").exists():
+        raise ValueError("run is already cleaned")
+    manifest = load_manifest(run_dir, run_id, expected_uid)
+    if bridge != manifest["bridge"] or subnet != manifest["subnet"]:
+        raise ValueError("late attestation topology differs from the run manifest")
+    if profile in manifest["resource_attestations"]:
+        raise ValueError("full-profile attestation already exists; refusing to overwrite")
+    if "baseline" not in manifest["resource_attestations"]:
+        raise ValueError("run has no baseline attestation; its lifecycle is not the expected one")
+
+    operations = manifest["operations"]
+    required_complete = (
+        "compose_baseline_up", "firewall_chain_create", "firewall_rule_1", "firewall_rule_2",
+        "firewall_rule_3", "firewall_rule_4", "firewall_rule_5", "firewall_jump",
+        "compose_down_before_full", "compose_full_up",
+    )
+    for name in required_complete:
+        state = operations.get(name)
+        if not isinstance(state, dict) or state.get("phase") != "complete":
+            raise ValueError(f"required lifecycle step is not complete: {name}")
+    forbidden = sorted(name for name in operations if LATE_ATTESTATION_FORBIDDEN_OPERATIONS.fullmatch(name))
+    if forbidden:
+        raise ValueError("run mutated resources after full startup: " + ",".join(forbidden))
+    full_up_ns = operations["compose_full_up"]["time_ns"]
+    down_ns = operations["compose_down_before_full"]["time_ns"]
+    latest = max(operations, key=lambda name: operations[name]["time_ns"])
+    if latest != "compose_full_up" or not down_ns < full_up_ns:
+        raise ValueError("compose_full_up is not the last recorded lifecycle step")
+
+    # Same identity checks a normal attestation uses: labels, names, exact service
+    # set, exact attachments, pinned api/n8n addresses, n8n bridge and subnet.
+    attestation = build_resource_attestation(
+        containers, networks, run_id, profile, manifest["network"], bridge, subnet
+    )
+
+    created = parse_created_inventory(created_text)
+    expected_keys = {("container", record["id"]) for record in attestation["containers"]}
+    expected_keys |= {("network", record["id"]) for record in attestation["networks"]}
+    if set(created) != expected_keys:
+        raise ValueError("creation times do not cover exactly the attested resources")
+    for key, created_ns in created.items():
+        if not down_ns < created_ns <= full_up_ns:
+            raise ValueError(f"{key[0]} was not created inside this run's full startup window")
+
+    late_record = {
+        "schema": 1,
+        "run_id": run_id,
+        "profile": profile,
+        "validation_outcome": "failed",
+        "failed_check": LATE_ATTESTATION_FAILED_CHECK,
+        "cleanup_check_failed": LATE_ATTESTATION_CLEANUP_CHECK,
+        "failure_cause": "PROFILE_SERVICES api/api-egress network attachments were swapped relative to compose.yaml",
+        "attestation_timing": "late",
+        "attestation_sha256": _attestation_sha256(attestation),
+        "compose_down_before_full_complete_ns": down_ns,
+        "compose_full_up_complete_ns": full_up_ns,
+        "resources_created_window_verified": True,
+        "owned_policy_state": LATE_ATTESTATION_POLICY_STATE,
+        "container_count": len(attestation["containers"]),
+        "network_count": len(attestation["networks"]),
+        "note": "Recorded after the run failed, solely to let guarded recovery remove this run's own "
+                "resources. This run did NOT pass validation.",
+    }
+    return manifest, attestation, late_record
+
+
+def load_late_attestation_record(run_dir: Path, run_id: str, expected_uid: int = 0) -> dict:
+    path = run_dir / LATE_ATTESTATION_NAME
+    _secure_file(path, expected_uid)
+    record = json.loads(path.read_text())
+    if (not isinstance(record, dict) or record.get("schema") != 1 or record.get("run_id") != run_id
+            or record.get("validation_outcome") != "failed" or record.get("attestation_timing") != "late"
+            or not re.fullmatch(r"[a-f0-9]{64}", str(record.get("attestation_sha256", "")))):
+        raise ValueError("late attestation record is invalid")
+    return record
+
+
+def record_late_attestation(
+    run_dir: Path, run_id: str, profile: str, containers: list[dict], networks: list[dict],
+    bridge: str, subnet: str, created_text: str, policy_state: str, expected_uid: int = 0,
+    now_ns: int | None = None,
+) -> dict:
+    manifest, attestation, late_record = plan_late_attestation(
+        run_dir, run_id, profile, containers, networks, bridge, subnet, created_text, policy_state, expected_uid
+    )
+    late_record["recorded_ns"] = time.time_ns() if now_ns is None else now_ns
+    path = run_dir / LATE_ATTESTATION_NAME
+    if path.exists() or path.is_symlink():
+        # Resume only an interrupted earlier attempt for the very same attestation.
+        existing = load_late_attestation_record(run_dir, run_id, expected_uid)
+        if existing.get("attestation_sha256") != late_record["attestation_sha256"]:
+            raise ValueError("an existing late attestation record describes different resources")
+    else:
+        # The FAILED outcome is written first, so an attestation can never exist
+        # without the record saying this run did not pass.
+        atomic_create(path, (json.dumps(late_record, sort_keys=True) + "\n").encode(), 0o600)
+    manifest["resource_attestations"][profile] = attestation
+    atomic_write(run_dir / MANIFEST_NAME, (json.dumps(manifest, sort_keys=True) + "\n").encode(), 0o600)
+    return late_record
+
+
 def recovery_status(run_dir: Path, run_id: str, expected_uid: int = 0) -> str:
     if finalize_receipt(run_dir, run_id, expected_uid):
         return "cleaned"
@@ -819,6 +1083,8 @@ def main(argv: list[str]) -> int:
             print(recovery_status(run_dir, argv[3], os.geteuid()))
         elif mode == "complete" and len(argv) == 4:
             complete_run(Path(argv[2]), argv[3])
+        elif mode == "failure-receipt" and len(argv) == 7:
+            record_failure_receipt(Path(argv[2]), argv[3], argv[4], argv[5], argv[6])
         elif mode == "inventory" and len(argv) == 8:
             containers = parse_container_inventory(Path(argv[6]).read_text())
             networks = parse_network_inventory(Path(argv[7]).read_text())
@@ -833,6 +1099,24 @@ def main(argv: list[str]) -> int:
                 record_resource_attestation(run_dir, run_id, profile, containers, networks, argv[7], argv[8], os.geteuid())
             else:
                 verify_resource_attestation(run_dir, run_id, profile, containers, networks, argv[7], argv[8], os.geteuid())
+        elif mode in {"late-attest", "late-attest-check"} and len(argv) == 11:
+            run_dir, run_id, profile = Path(argv[2]), argv[3], argv[4]
+            containers = parse_container_inventory(Path(argv[5]).read_text())
+            networks = parse_network_inventory(Path(argv[6]).read_text())
+            created_text = Path(argv[9]).read_text()
+            if mode == "late-attest-check":
+                plan_late_attestation(run_dir, run_id, profile, containers, networks,
+                                      argv[7], argv[8], created_text, argv[10], os.geteuid())
+            else:
+                record_late_attestation(run_dir, run_id, profile, containers, networks,
+                                        argv[7], argv[8], created_text, argv[10], os.geteuid())
+        elif mode == "late-attestation-outcome" and len(argv) == 4:
+            run_dir, run_id = Path(argv[2]), argv[3]
+            if (run_dir / LATE_ATTESTATION_NAME).exists():
+                record = load_late_attestation_record(run_dir, run_id, os.geteuid())
+                print(f"validation_outcome={record['validation_outcome']} failed_check={record['failed_check']} attestation_timing=late")
+            else:
+                print("none")
         elif mode == "pre-run-inventory" and len(argv) == 6:
             validate_pre_run_inventory(Path(argv[2]).read_text(), Path(argv[3]).read_text(), argv[4], argv[5])
         elif mode == "recovery-command" and len(argv) == 5:

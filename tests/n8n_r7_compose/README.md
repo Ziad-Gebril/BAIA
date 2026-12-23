@@ -18,9 +18,12 @@ The script's Docker cleanup is scoped to its random project and uses only
 
 ## Native-host handoff artifact
 
-The disposable `n8n_egress` bridge uses the current test-only subnet
-`10.253.240.0/24`, with n8n at `10.253.240.20`, api-egress at
-`10.253.240.10`, IPv6 disabled, and a per-run generated Linux bridge name.
+The separate full-validation run uses the test-only subnet
+`10.253.242.0/24`, with n8n at `10.253.242.20`, api-egress at
+`10.253.242.10`, IPv6 disabled, and a per-run generated Linux bridge name.
+The preserved baseline remains on `10.253.241.0/24`; its existing manifest
+and resource identities are read-only protected evidence. Historical schema-2
+topology tuples remain accepted for exact evidence validation and recovery.
 Route inventory is checked during preflight and rechecked immediately before
 baseline Compose creation. The native-host wrapper is
 `run_native_host_validation.sh`. It is a review artifact and has not been run
@@ -57,6 +60,18 @@ directly owned by a host-namespace `dockerd` process, then checks that the
 inspected project bridge name resolves to a bridge interface in the host
 namespace before policy installation.
 
+Before creating the new project, the wrapper rechecks the selected subnet
+against the complete host route table and every current Docker IPAM subnet.
+It then writes a mode-0600 preserved-baseline snapshot into the new run's
+root-only recovery directory. The snapshot binds the baseline run ID, sealed
+attestation digest, container IDs, and network ID. Before project teardown,
+owned firewall-rule removal, and final completion, a read-only guard validates
+the original sealed evidence and compares live resources with that snapshot.
+Any missing, changed, or malformed snapshot or live identity blocks the
+affected operation and preserves recovery evidence. The preserved baseline is
+never a cleanup target. A hard interruption before the snapshot is written
+leaves the new run unrecoverable automatically and requires separate review.
+
 For the separately authorized read-only gate, invoke
 `run_native_host_validation.sh --preflight-only`. It performs the native-host
 and Docker metadata checks plus read-only firewall/network snapshots, then
@@ -64,6 +79,47 @@ exits before generating the test key, invoking Compose, or changing firewall
 rules. Its temporary diagnostics are removed and completion is reported as
 `native_host_preflight_only_complete`; this mode does not claim that the
 disposable validation ran.
+
+Host prerequisite for the full validation and `--preflight-only`: the
+`br_netfilter` module must be loaded with
+`net.bridge.bridge-nf-call-iptables=1`. Without it, same-bridge api-to-n8n
+traffic is switched at layer 2 and never reaches host iptables or host
+conntrack, so the owned `DOCKER-USER` policy cannot match it and the conntrack
+proof cannot be observed. Docker Engine loads `br_netfilter` only when its own
+configuration requires it, so a default daemon may leave it unloaded. The
+wrapper only reads `/proc/sys/net/bridge/bridge-nf-call-iptables` and fails
+closed with `bridge_netfilter_module_absent`, `bridge_netfilter_state_unreadable`
+or `bridge_nf_call_iptables_disabled`; it never loads modules or writes
+sysctls. Enabling it is a host-wide owner decision because it makes bridged
+traffic on every Linux bridge traverse the host `FORWARD` chain. Recovery and
+`--baseline-evidence-only` do not require it.
+
+Normal-run firewall comparisons (each phase check and cleanup) normalize both
+snapshots with `normalize-firewall-snapshot`, as recovery already does: only
+the `# Generated`/`# Completed` timestamp comments and chain `[packets:bytes]`
+counters are masked. Rule lines, chain names and chain policies are compared
+exactly. A normalizer failure is reported as `firewall_comparison_error`, not
+as drift.
+
+Late attestation for a run blocked by `exact_resource_attestation_missing`
+(for example a run that failed at `exact_resource_attestation_record` because
+of the former `PROFILE_SERVICES` api/api-egress swap):
+`run_native_host_validation.sh --attest-late-check RUN_ID` performs every check
+and writes nothing; `--attest-late RUN_ID` then records the full-profile
+attestation. Both run the recovery-mode identity preflight and never stop,
+delete or change Docker resources or firewall rules. They refuse unless the run
+is blocked for exactly that reason; its owned chain and jump are exactly the
+5-rule policy with `DOCKER-USER` otherwise equal to the pre-run baseline; the
+preserved baseline guard passes; the live inventory is exactly this run's
+complete full topology (labels, names, attachments, pinned addresses, bridge
+and subnet); every container and network was created between the
+`compose_down_before_full` and `compose_full_up` checkpoints; and
+`compose_full_up` is the last recorded lifecycle step. A root-only
+`late-attestation.json` is written before the attestation and records
+`validation_outcome: failed`; it is kept after recovery, and recovery prints
+it as `RECOVERY_NOTE`. A completion receipt's `cleaned` status describes
+cleanup only, never a validation pass. Teardown still requires a separate
+`--recover RUN_ID`, which repeats its own checks.
 
 For separately authorized candidate evidence capture, invoke
 `run_native_host_validation.sh --baseline-evidence-only`. This mode performs
@@ -143,7 +199,12 @@ disposable validation ran.
 
 The broker reply rule is restricted to conntrack reply direction and the
 original n8n-to-api-egress TCP destination port 8080 tuple. The direct-flow
-probe binds source port 8080 while connecting to n8n:5678; the policy check
+probe binds source port 8080 while connecting to n8n:5678. The baseline
+conntrack proof matches only that exact tuple (`sport=8080 dport=5678`) and
+requires `ESTABLISHED` and `[ASSURED]` on the same entry, so the earlier
+health request's ASSURED `TIME_WAIT` entry cannot satisfy it. When a run
+fails but cleanup succeeds, the root-only runtime diagnostics directory is
+kept and reported as `DIAGNOSTICS_PRESERVED`. The policy check
 requires a matching drop counter and no mock execution. Full IPv4 and IPv6
 `iptables-save` snapshots cover all tables exposed by those tools before the
 project lifecycle and after project teardown. Only the exact run-owned chain
