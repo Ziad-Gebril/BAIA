@@ -8,7 +8,6 @@ from leadflow.api.auth_dependencies import (
     AuthPrincipal,
     WorkflowPrincipal,
     require_dashboard_access,
-    require_user_or_workflow,
     require_user_or_workflow_csrf,
     validate_session_csrf,
 )
@@ -60,7 +59,7 @@ def submit_lead(lead: LeadCreate) -> LeadResponse:
 @router.get(
     "/{lead_id}",
     response_model=LeadResponse,
-    dependencies=[Depends(require_user_or_workflow)],
+    dependencies=[Depends(require_dashboard_access)],
 )
 def retrieve_lead(lead_id: UUID) -> LeadResponse:
     """Fetch stored lead fields and its separate classification by UUID."""
