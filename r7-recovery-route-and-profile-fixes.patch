@@ -1,0 +1,69 @@
+diff --git a/tests/n8n_r7_compose/host_firewall_checks.py b/tests/n8n_r7_compose/host_firewall_checks.py
+--- a/tests/n8n_r7_compose/host_firewall_checks.py	2026-12-20 22:48:59.034512285 +0200
++++ b/tests/n8n_r7_compose/host_firewall_checks.py	2026-12-20 22:48:59.036523967 +0200
+@@ -214,7 +214,17 @@
+         except ValueError as error:
+             raise ValueError("unparseable host route") from error
+         if current.version == network.version and current.overlaps(network):
+-            if str(current) != str(network) or route.get("dev") != bridge:
++            if route.get("dev") != bridge:
++                raise ValueError("recovery subnet overlaps an unrelated host route")
++            # `ip -j route show table all` also lists the kernel's local/broadcast
++            # host entries for the owned bridge address; accept only those shapes.
++            owned_local_entry = (
++                route.get("table") == "local"
++                and route.get("type") in {"local", "broadcast"}
++                and current.prefixlen == current.max_prefixlen
++                and current.subnet_of(network)
++            )
++            if str(current) != str(network) and not owned_local_entry:
+                 raise ValueError("recovery subnet overlaps an unrelated host route")
+ 
+ 
+diff --git a/tests/n8n_r7_compose/run_native_host_validation.sh b/tests/n8n_r7_compose/run_native_host_validation.sh
+--- a/tests/n8n_r7_compose/run_native_host_validation.sh	2026-12-20 22:48:59.038118872 +0200
++++ b/tests/n8n_r7_compose/run_native_host_validation.sh	2026-12-20 22:48:59.039386233 +0200
+@@ -136,7 +136,8 @@
+ 
+ compose_baseline_up() { compose --profile baseline up -d baseline-n8n baseline-api-egress-probe >/dev/null 2>&1; }
+ compose_full_up() { compose --profile full up -d >/dev/null 2>&1; }
+-compose_project_down() { compose down --remove-orphans >/dev/null 2>&1; }
++# Services are profile-gated; down must enable every profile used by up.
++compose_project_down() { compose --profile baseline --profile full down --remove-orphans >/dev/null 2>&1; }
+ compose_auth_stop() { compose stop gateway-auth >/dev/null 2>&1; }
+ compose_auth_start() { compose start gateway-auth >/dev/null 2>&1; }
+ 
+diff --git a/tests/n8n_r7_compose/test_recovery_state.py b/tests/n8n_r7_compose/test_recovery_state.py
+--- a/tests/n8n_r7_compose/test_recovery_state.py	2026-12-20 22:48:59.047131868 +0200
++++ b/tests/n8n_r7_compose/test_recovery_state.py	2026-12-20 22:48:59.048842356 +0200
+@@ -609,6 +609,30 @@
+         with self.assertRaises(ValueError):
+             firewall.validate_recovery_routes(json.dumps([{"dst": "172.30.0.0/16", "dev": "r7a1b2c3d4e5f6"}]), "172.30.240.0/24", "r7a1b2c3d4e5f6")
+ 
++    def test_recovery_route_accepts_owned_bridge_local_table_entries_only(self):
++        subnet, bridge = "172.30.240.0/24", "r7a1b2c3d4e5f6"
++        owned = [
++            {"dst": "default", "dev": "eth0"},
++            {"dst": subnet, "dev": bridge, "protocol": "kernel", "scope": "link"},
++            {"type": "local", "dst": "172.30.240.1", "dev": bridge, "table": "local"},
++            {"type": "broadcast", "dst": "172.30.240.255", "dev": bridge, "table": "local"},
++        ]
++        firewall.validate_recovery_routes(json.dumps(owned), subnet, bridge)
++        for extra in (
++            {"type": "local", "dst": "172.30.240.1", "dev": "eth1", "table": "local"},
++            {"dst": "172.30.240.9", "dev": bridge},
++            {"type": "unicast", "dst": "172.30.240.9", "dev": bridge, "table": "local"},
++            {"type": "broadcast", "dst": "172.30.240.0/25", "dev": bridge, "table": "local"},
++            {"dst": subnet, "dev": "eth1"},
++        ):
++            with self.assertRaises(ValueError):
++                firewall.validate_recovery_routes(json.dumps(owned + [extra]), subnet, bridge)
++
++    def test_project_down_enables_every_profile_used_by_up(self):
++        script = Path(__file__).with_name("run_native_host_validation.sh").read_text()
++        line = next(row for row in script.splitlines() if row.startswith("compose_project_down()"))
++        self.assertIn("--profile baseline --profile full down --remove-orphans", line)
++
+     def test_exact_normalization_preserves_unrelated_rules_and_rejects_nonempty_unknown_chain(self):
+         chain, bridge = "BR7_A1B2C3D4E5F6", "r7a1b2c3d4e5f6"
+         rules = firewall.expected_policy_rules(chain, bridge, "172.30.240.10", "172.30.240.20")

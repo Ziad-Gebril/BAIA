@@ -1,0 +1,42 @@
+[1mdiff --git a/docker/n8n-admin/nginx.conf b/docker/n8n-admin/nginx.conf[m
+[1mindex cfe4f99..ad0c1ef 100644[m
+[1m--- a/docker/n8n-admin/nginx.conf[m
+[1m+++ b/docker/n8n-admin/nginx.conf[m
+[36m@@ -9,6 +9,9 @@[m [mhttp {[m
+     server_tokens off;[m
+     client_body_temp_path /tmp/client_body;[m
+     proxy_temp_path /tmp/proxy;[m
+[32m+[m[32m    fastcgi_temp_path /tmp/fastcgi;[m
+[32m+[m[32m    uwsgi_temp_path /tmp/uwsgi;[m
+[32m+[m[32m    scgi_temp_path /tmp/scgi;[m
+     map $http_upgrade $connection_upgrade {[m
+         default upgrade;[m
+         '' close;[m
+[1mdiff --git a/docker/n8n-api-egress/nginx.conf b/docker/n8n-api-egress/nginx.conf[m
+[1mindex dc1d697..d9a4920 100644[m
+[1m--- a/docker/n8n-api-egress/nginx.conf[m
+[1m+++ b/docker/n8n-api-egress/nginx.conf[m
+[36m@@ -10,6 +10,9 @@[m [mhttp {[m
+     client_max_body_size 64k;[m
+     client_body_temp_path /tmp/client_body;[m
+     proxy_temp_path /tmp/proxy;[m
+[32m+[m[32m    fastcgi_temp_path /tmp/fastcgi;[m
+[32m+[m[32m    uwsgi_temp_path /tmp/uwsgi;[m
+[32m+[m[32m    scgi_temp_path /tmp/scgi;[m
+     log_format api_egress 'method=$request_method uri=$uri status=$status upstream_status=$upstream_status';[m
+     access_log /dev/stdout api_egress;[m
+     error_log /dev/stderr warn;[m
+[1mdiff --git a/docker/n8n-gateway/nginx.conf b/docker/n8n-gateway/nginx.conf[m
+[1mindex 163c126..b29db5e 100644[m
+[1m--- a/docker/n8n-gateway/nginx.conf[m
+[1m+++ b/docker/n8n-gateway/nginx.conf[m
+[36m@@ -10,6 +10,9 @@[m [mhttp {[m
+     default_type application/octet-stream;[m
+     client_body_temp_path /tmp/client_body;[m
+     proxy_temp_path /tmp/proxy;[m
+[32m+[m[32m    fastcgi_temp_path /tmp/fastcgi;[m
+[32m+[m[32m    uwsgi_temp_path /tmp/uwsgi;[m
+[32m+[m[32m    scgi_temp_path /tmp/scgi;[m
+ [m
+     # Logs contain routing metadata only; never request headers or bodies.[m
+     log_format gateway 'method=$request_method uri=$uri status=$status upstream_status=$upstream_status';[m
